@@ -1013,6 +1013,7 @@ class ErrorHandlerTests(TestCase):
         mock_send.assert_not_awaited()
 
 
+@patch("telegram_provider.handlers.account_enabled", AsyncMock(return_value=True))
 class LinkHandlerTests(TestCase):
     """Coverage for /link (submit_link) and /deletelink (delete_link) handlers.
 
@@ -1422,6 +1423,7 @@ class LinkHandlerTests(TestCase):
             spotting_today_parser().parse_args(["--use-actual-date", "--cutoff=0300"])
 
 
+@patch("telegram_provider.handlers.account_enabled", AsyncMock(return_value=True))
 class MediaHandlerTests(TestCase):
     """Coverage for the photo/video handler (handlers.media) once a message passes
     its reply rule; test_media_reply.py covers the rule itself on real rows.
@@ -1757,6 +1759,7 @@ class MediaHandlerTests(TestCase):
         mocks["retry"].assert_not_awaited()
 
 
+@patch("telegram_provider.handlers.account_enabled", AsyncMock(return_value=True))
 class ApproveHandlerTests(TestCase):
     """Coverage for /approve (handlers.approve).
 
@@ -2073,6 +2076,7 @@ class _AsyncIterable:
         return _generator()
 
 
+@patch("telegram_provider.handlers.account_enabled", AsyncMock(return_value=True))
 class SpotHandlerTests(TestCase):
     """Coverage for the /spot handler's vehicle lookup.
 

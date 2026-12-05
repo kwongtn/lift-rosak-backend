@@ -354,6 +354,7 @@ def _reply(update: MagicMock) -> str:
 
 
 @override_settings(CACHES=LOCMEM_CACHES)
+@patch("telegram_provider.handlers.account_enabled", AsyncMock(return_value=True))
 class VerifyHandlerTests(TestCase):
     def setUp(self):
         cache.clear()
@@ -655,6 +656,7 @@ class VerifyHandlerTests(TestCase):
         self.assertEqual(self._telegram_id(), "1001")
 
 
+@patch("telegram_provider.handlers.account_enabled", AsyncMock(return_value=True))
 class UnlinkHandlerTests(TestCase):
     def setUp(self):
         self.user = User.objects.create(

@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
 from datetime import time as time_of_day
 from threading import Lock
@@ -11,7 +12,7 @@ from django.conf import settings
 from django.db.models import Q
 from django.utils import timezone
 from telegram import Message
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, Forbidden, RetryAfter
 
 from operation.enums import VehicleStatus
 from operation.models import VehicleLine
@@ -186,17 +187,109 @@ async def send_message(
         },
     )
 
-    for attempt in range(1, MAX_RETRIES + 1):
+    async def send() -> Message:
+        return await app.bot.send_message(chat_id=chat_id, text=text, **kwargs)
+
+    delivered, message = await _deliver(app, log, chat_id, send, what="send")
+    if not delivered:
+        return None
+    log.sent_at = timezone.now()
+    if return_log:
+        log.payload["message"] = _outbound_message_payload(message)
+    await log.asave()
+    return (message, log) if return_log else message
+
+
+async def edit_message(
+    chat_id: int | str,
+    message_id: int,
+    text: str,
+    *,
+    attempts: int = MAX_RETRIES,
+    ping_admin: bool = True,
+    **kwargs: Any,
+) -> bool | None:
+    """Edit a message the bot sent, through the same governed egress as
+    `send_message` (one OUTBOUND audit row, the same retries and dead letter). True
+    when the message reads `text` ("message is not modified" included), False when
+    the edit failed, None when the message is no longer there (never retried, and
+    the admin chat is not told: the caller should forget it). A refused edit
+    (`BadRequest`, `Forbidden`) is not retried: it would be refused again.
+    `ping_admin=False`: the caller has another try coming, so a failure is only
+    audited.
+    """
+    app = await get_ptb_application()
+    log = await TelegramLogs.objects.acreate(
+        direction=MessageDirection.OUTBOUND,
+        payload={
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            **_json_serializable_kwargs(kwargs),
+        },
+    )
+
+    gone: list[BadRequest] = []
+
+    async def edit() -> None:
+        try:
+            await app.bot.edit_message_text(
+                text=text, chat_id=chat_id, message_id=message_id, **kwargs
+            )
+        except BadRequest as exc:
+            reason = exc.message.lower()
+            if "message to edit not found" in reason:
+                gone.append(exc)  # not a failure to retry or report
+            elif "message is not modified" not in reason:
+                raise
+
+    delivered, _ = await _deliver(
+        app,
+        log,
+        chat_id,
+        edit,
+        what="edit",
+        attempts=attempts,
+        final=(BadRequest, Forbidden),
+        ping_admin=ping_admin,
+    )
+    if gone:
+        log.last_error = f"BadRequest: {gone[0].message}"
+        await log.asave()
+        return None
+    if delivered:
+        log.sent_at = timezone.now()
+        await log.asave()
+    return delivered
+
+
+async def _deliver(
+    app: "Application",
+    log: TelegramLogs,
+    chat_id: int | str,
+    call: Callable[[], Awaitable[Any]],
+    *,
+    what: str,
+    attempts: int = MAX_RETRIES,
+    final: tuple[type[Exception], ...] = (),
+    ping_admin: bool = True,
+) -> tuple[bool, Any]:
+    """One governed delivery: the per-chat rate limit, then at most `attempts` tries
+    with backoff (honouring `RetryAfter`; an error in `final` ends them), each failure
+    saved on the audit row. After the last, the row keeps `sent_at=None` (the dead
+    letter) and, unless `ping_admin` is off, the admin chat is told. On success the
+    caller stamps and saves it."""
+    for attempt in range(1, attempts + 1):
         try:
             rate_delay = rate_limiter.acquire(chat_id)
             if rate_delay > 0:
                 await asyncio.sleep(rate_delay)
-            message = await app.bot.send_message(chat_id=chat_id, text=text, **kwargs)
+            result = await call()
         except Exception as exc:  # boundary: every provider failure is audited
             log.retry_count = attempt
             log.last_error = f"{type(exc).__name__}: {exc}"
             await log.asave()
-            if attempt == MAX_RETRIES:
+            if attempt == attempts or isinstance(exc, final):
                 break
             backoff = BACKOFF_BASE_SECONDS**attempt
             if isinstance(exc, RetryAfter):
@@ -206,25 +299,21 @@ async def send_message(
                 backoff = retry_after
             await asyncio.sleep(backoff)
         else:
-            log.sent_at = timezone.now()
             log.retry_count = attempt - 1
-            if return_log:
-                log.payload["message"] = _outbound_message_payload(message)
-            await log.asave()
-            return (message, log) if return_log else message
+            return True, result
 
     # Dead-lettered (sent_at stays None). Best-effort admin ping — a direct
     # bot call, deliberately NOT recursing into send_message.
-    if settings.TELEGRAM_ADMIN_CHAT_ID:
+    if ping_admin and settings.TELEGRAM_ADMIN_CHAT_ID:
         with contextlib.suppress(Exception):
             await app.bot.send_message(
                 chat_id=settings.TELEGRAM_ADMIN_CHAT_ID,
                 text=(
-                    f"[rosak] Telegram send failed after {MAX_RETRIES} attempts "
+                    f"[rosak] Telegram {what} failed after {log.retry_count} attempts "
                     f"to chat {chat_id}: {log.last_error}"
                 ),
             )
-    return None
+    return False, None
 
 
 async def retry_on_error(

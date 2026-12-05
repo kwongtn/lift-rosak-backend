@@ -5,7 +5,10 @@ through here. Each public write is one sync function: one `transaction.atomic`, 
 advisory locks first (user, then asset; station and class when adding a unit), then
 the rules of `lifecycle.py`, the `Issue` projection, its `Resolution`, the unit's
 `is_hidden` and, on commit, the moderator alerts. Call it through one
-`sync_to_async`: a transaction and its locks cannot span awaits.
+`sync_to_async`: a transaction and its locks cannot span awaits. Every change also
+moves the version of the Telegram messages with buttons about the unit
+(`telegram_provider/asset_alerts.py`); flags and account unlinking, which change
+nothing such a message shows, do not.
 
 Expected outcomes come back in a `FaultResult` and are never raised. Malformed input
 raises `FaultInputError` (the GraphQL layer turns it into its usual error); a rider
@@ -224,6 +227,10 @@ def _fresh_reads(func: Callable[P, R]) -> Callable[P, R]:
     return inner
 
 
+# for a caller outside this module that reads under `lock_unit`
+fresh_reads = _fresh_reads
+
+
 # -- small helpers -----------------------------------------------------------------
 
 
@@ -254,6 +261,15 @@ def _lock_station_class(station_id: int, kind: str) -> None:
     _lock(LOCK_STATION_CLASS + sorted(REGISTRY).index(kind), station_id)
 
 
+def lock_unit(user_id: int | None, asset_id: int) -> None:
+    """The locks of a write on a unit, in order (the user's, then the unit's), for a
+    caller that reads and writes under them in its own transaction. The services take
+    them again, which a transaction may."""
+    if user_id is not None:
+        _lock(LOCK_USER, user_id)
+    _lock(LOCK_ASSET, asset_id)
+
+
 def _text(value: str, name: str) -> str:
     value = (value or "").strip()
     if len(value) > TEXT_MAX_LENGTH:
@@ -275,6 +291,15 @@ def _on_commit(
         )
 
     transaction.on_commit(send, robust=True)
+
+
+def _alerts_changed(asset_id: int, *issue_ids: uuid.UUID | None) -> None:
+    """The unit or one of its issues changed: the Telegram messages with buttons about
+    it are out of date. Their version goes up in this transaction, so a tap on one is
+    refused, and each is redrawn after the commit."""
+    from telegram_provider import asset_alerts  # no module-level cross-app import
+
+    asset_alerts.bump(asset_id, [pk for pk in issue_ids if pk is not None])
 
 
 def assets_enabled() -> bool:
@@ -589,9 +614,17 @@ def _apply_due_close(
         return None
     _system_row(issue, ReportType.AUTO_RESOLVE, due)
     _recompute(issue, now)
+    _alerts_changed(asset_id, issue.pk)
     if alert:
         _on_commit(AlertTrigger.LIFT_CLOSED_NO_OBJECTION, asset_id, issue.pk)
     return issue.pk
+
+
+@_fresh_reads
+def close_if_due(asset_id: int) -> None:
+    """Apply a due 72-hour close now, as any write on the unit would. The caller holds
+    the unit's lock."""
+    _apply_due_close(asset_id, assets_enabled(), _now(None), alert=True)
 
 
 def _refresh_hidden(asset_id: int) -> None:
@@ -893,6 +926,7 @@ def _report_broken(
     )
     _, flagged = _recompute(issue, now)
     _refresh_hidden(asset.pk)
+    _alerts_changed(asset.pk, issue.pk)
     if opening and asset.asset_type == AssetType.LIFT:
         _on_commit(AlertTrigger.NEW_LIFT_ISSUE, asset.pk, issue.pk)
     if flagged:
@@ -1021,6 +1055,7 @@ def report_working(
             )
         entry_id = _write_claim(who, issue, new, client_key, note=note)
         ev, flagged = _recompute(issue, now)
+        _alerts_changed(asset.pk, issue.pk)
         riders_closed = ev.resolution in (
             ResolutionKind.REPORTER,
             ResolutionKind.RIDERS,
@@ -1071,6 +1106,7 @@ def _team_claim(
         occurred_at=now,
     )
     entry_id = report_entry_id(claim.pk)
+    _alerts_changed(asset.pk)
     _on_commit(AlertTrigger.TEAM_MARK_CLAIM, asset.pk, entry_id=entry_id)
     return FaultResult(
         outcome=OUT.SENT_TO_MODERATORS, entry_id=entry_id, asset_id=asset.pk
@@ -1127,6 +1163,7 @@ def retract(
         if row_type == ReportType.NOTE or issue_id is None:  # or a team claim
             model.all_objects.filter(pk=pk).update(is_removed=True)
             _retract_note_of(kind, pk)
+            _alerts_changed(asset_id, issue_id)
             return result
         _apply_due_close(asset_id, who.flag_on, now, alert=True)
         open_issue = _open_issue(asset_id)
@@ -1147,6 +1184,7 @@ def retract(
             )
         transaction.savepoint_commit(point)
         _refresh_hidden(asset_id)
+        _alerts_changed(asset_id, issue_id, *settled.states)
         for flagged in settled.flagged:
             _on_commit(AlertTrigger.NEEDS_REVIEW, asset_id, flagged)
         return result
@@ -1252,6 +1290,8 @@ def retract_all_by_user(
                     result.withdrawn.append(pk)
             result.combined += settled.combined
             _refresh_hidden(asset_id)
+            # `states` leaves out an issue combined away, touched or not
+            _alerts_changed(asset_id, *touched, *settled.states, *emptied)
         result.changed = expected is not None and result.digest() != expected
         if dry_run or result.changed:
             transaction.set_rollback(True)
@@ -1308,8 +1348,12 @@ def merge_units(
             target.pk, moved | were_open, were_open, combine=True, flag_on=flag_on,
             now=now,
         )  # fmt: skip
+        from telegram_provider import asset_alerts  # no module-level cross-app import
+
+        asset_alerts.move_to_merged_unit(source.pk, target.pk)  # before the delete
         source.delete()
         _refresh_hidden(target.pk)
+        _alerts_changed(target.pk, *moved, *were_open)
         kept = _open_issue(target.pk)
         return FaultResult(
             outcome=OUT.RECORDED,
@@ -1457,6 +1501,7 @@ def moderate_issue(
             issue = Issue.objects.get(pk=issue_id)
             issue.reviewed_at = now
             _recompute(issue, now)
+        _alerts_changed(asset_id, issue_id)
         return FaultResult(
             outcome=OUT.RECORDED,
             issue_id=issue_id,
@@ -1768,6 +1813,7 @@ def add_note(
             **place,
             **{link: pk},
         )
+        _alerts_changed(asset_id, issue_id)
         return FaultResult(
             outcome=OUT.SENT_TO_MODERATORS if issue_id is None else OUT.RECORDED,
             entry_id=report_entry_id(added.pk),
@@ -1800,6 +1846,7 @@ def remove_note(
         if note.note_removed_at is None:
             note.note_removed_at = _now(now)
             note.save(update_fields=["note_removed_at"])
+            _alerts_changed(asset_id, issue_id)
         return FaultResult(
             outcome=OUT.RECORDED,
             issue_id=issue_id,
@@ -1880,10 +1927,12 @@ def flag_note(
         today = ReportFlag.objects.filter(user_id=writer.user_id, created__gt=now - DAY)
         if who.rider and today.count() >= lifecycle.FLAGS_PER_DAY:
             return FaultResult(error=ERR.LIMIT_REACHED, asset_id=asset_id)
+        first = not flags.exists()
         ReportFlag.objects.create(
             report=note, user_id=writer.user_id, reason=reason, created=now
         )
-        # seam for the Telegram messages (a note's first flag, hidden by flags)
+        # The moderators hear of a note's first flag, or that flags hid it.
+        trigger = AlertTrigger.NOTE_FLAGGED if first else None
         if note.reviewed_at is None and note.note_hidden_at is None:
             accounts = {
                 a or key for a, key in flags.values_list("user", "unlinked_key")
@@ -1894,6 +1943,9 @@ def flag_note(
             ):
                 note.note_hidden_at = now
                 note.save(update_fields=["note_hidden_at"])
+                trigger = AlertTrigger.NOTE_HIDDEN
+        if trigger is not None:
+            _on_commit(trigger, asset_id, issue_id, report_entry_id(note.pk))
         return done
 
 
@@ -1957,6 +2009,7 @@ def moderate_entry(
             note.save(update_fields=["note_hidden_at", "note_hidden_by", "reviewed_at"])
         if team:
             Report.all_objects.filter(pk=pk).update(reviewed_at=now)
+        _alerts_changed(asset_id, issue_id)
         return result
 
 

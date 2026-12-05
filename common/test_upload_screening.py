@@ -672,7 +672,13 @@ class ReleaseIsConvertedOnceTests(NoBrokerTestCase):
         message.reply_to_message.chat.id = -1
         message.reply_html = AsyncMock()
 
-        with patch("rosak.permissions.has_admin_claim", AsyncMock(return_value=True)):
+        with (
+            patch("rosak.permissions.has_admin_claim", AsyncMock(return_value=True)),
+            patch(
+                "telegram_provider.handlers.account_enabled",
+                AsyncMock(return_value=True),
+            ),
+        ):
             async_to_sync(handlers.approve)(MagicMock(message=message), MagicMock())
 
         self.held.refresh_from_db()

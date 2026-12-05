@@ -6,9 +6,11 @@ once per transition, with IDs and a trigger only; the hourly sweep calls
 `reporting/tasks.py` that reads the state again when it runs, builds the text here
 and sends it to `TELEGRAM_MODERATOR_CHAT_ID` through
 `telegram_provider/utils.py::send_message`. The text names the station, the unit,
-its state and two links: never names, notes, `label_seen` or `location_hint`.
+its state and two links (a flagged note's: no state, and a link to the note in
+Django admin): never names, notes, flag reasons, `label_seen` or `location_hint`.
 Retract all and merge send nothing. An empty `TELEGRAM_MODERATOR_CHAT_ID` turns
-alerts off: nothing queued, sent or logged.
+alerts off: nothing queued, sent or logged. With `TELEGRAM_WEBHOOK_SECRET` set, a
+message may carry buttons (`telegram_provider/asset_alerts.py`).
 """
 
 import html
@@ -65,6 +67,10 @@ class AlertTrigger(StrEnum):
     NEEDS_REVIEW = "NEEDS_REVIEW"
     # "works" on a team-marked unit with no open issue; `entry_id` is the claim
     TEAM_MARK_CLAIM = "TEAM_MARK_CLAIM"
+    # a note's first flag, unless that flag hid it; `entry_id` is the note's row
+    NOTE_FLAGGED = "NOTE_FLAGGED"
+    # flags hid a note; `entry_id` is the note's row
+    NOTE_HIDDEN = "NOTE_HIDDEN"
 
 
 QUIET_CLOSE = "closed, not confirmed: nobody objected for 72 hours"
@@ -75,7 +81,11 @@ HEADLINES = {
     AlertTrigger.RIDER_ADDED_UNIT: "Unit added by a rider",
     AlertTrigger.NEEDS_REVIEW: "Issue marked for review",
     AlertTrigger.TEAM_MARK_CLAIM: '"It works now" on a team-marked unit',
+    AlertTrigger.NOTE_FLAGGED: "A note was flagged",
+    AlertTrigger.NOTE_HIDDEN: "A note was hidden by flags",
 }
+# about one note, not the unit's state
+NOTE_TRIGGERS = (AlertTrigger.NOTE_FLAGGED, AlertTrigger.NOTE_HIDDEN)
 # what a close alert needs to still be true
 CLOSE_KINDS = {
     AlertTrigger.LIFT_CLOSED_BY_RIDERS: (
@@ -111,11 +121,11 @@ def queue_alert(
 ) -> None:
     """Queue one moderator alert. Runs after the write committed and never raises:
     a broker error is logged (without its text) and the alert is lost, never the
-    write. One call per issue (or, for `TEAM_MARK_CLAIM`, per claim) and trigger.
-    `entry_id` is `"r:<uuid>"`."""
+    write. One call per issue (for `TEAM_MARK_CLAIM`, per claim; for the note
+    triggers, per note) and trigger. `entry_id` is `"r:<uuid>"`."""
     from reporting.tasks import send_moderator_alert  # tasks imports the services
 
-    _publish(
+    publish(
         send_moderator_alert,
         {
             "trigger": str(trigger),
@@ -132,16 +142,18 @@ def queue_quiet_close_summary(issue_ids: Sequence[uuid.UUID]) -> None:
     task keeps the lifts. Never raises, like `queue_alert`."""
     from reporting.tasks import send_quiet_close_summary
 
-    _publish(
+    publish(
         send_quiet_close_summary,
         {"issue_ids": [str(pk) for pk in issue_ids]},
         f"summary of {len(issue_ids)} closes",
     )
 
 
-def _publish(task: Any, kwargs: dict[str, Any], what: str) -> None:
+def publish(task: Any, kwargs: dict[str, Any], what: str) -> bool:
+    """One publish attempt for a task about the moderator chat; never raises. False
+    when the chat is unset or the broker refused."""
     if not settings.TELEGRAM_MODERATOR_CHAT_ID:
-        return
+        return False
     try:
         with task.app.connection_for_write(
             transport_options=PUBLISH_TRANSPORT_OPTIONS
@@ -149,6 +161,8 @@ def _publish(task: Any, kwargs: dict[str, Any], what: str) -> None:
             task.apply_async(kwargs=kwargs, connection=connection, retry=False)
     except Exception as exc:  # boundary: a broker error may name the broker URL
         logger.error("Moderator alert %s not queued: %s", what, type(exc).__name__)
+        return False
+    return True
 
 
 def alert_text(
@@ -168,14 +182,33 @@ def alert_text(
     )
     if asset is None or not _still_true(trigger, asset, issue_id, entry_id):
         return None
-    station, unit, state, links = _describe(asset, now or timezone.now())
-    return (
-        f"<b>{html.escape(HEADLINES[trigger], quote=False)}</b>\n"
-        f"Station: {station}\n"
-        f"Unit: {unit}\n"
-        f"State: {state}\n"
-        f"{links}"
-    )
+    admin_path = None
+    if trigger in NOTE_TRIGGERS:
+        # the report list, filtered to the note: Hide note and Keep note are there
+        admin_path = (
+            f"{reverse('admin:reporting_report_changelist')}"
+            f"?id__exact={_row_id(entry_id)}"
+        )
+    return body(trigger, asset, now or timezone.now(), admin_path)
+
+
+def body(
+    trigger: AlertTrigger,
+    asset: Asset,
+    now: datetime,
+    admin_path: str | None = None,
+) -> str:
+    """The message about one unit (HTML): what happened, station, unit, state and
+    links. `admin_path` replaces the unit's Django admin page."""
+    station, unit, state, links = _describe(asset, now, admin_path)
+    lines = [
+        f"<b>{html.escape(HEADLINES[trigger], quote=False)}</b>",
+        f"Station: {station}",
+        f"Unit: {unit}",
+    ]
+    if trigger not in NOTE_TRIGGERS:
+        lines.append(f"State: {state}")
+    return "\n".join([*lines, links])
 
 
 def quietly_closed_lift_issues(issue_ids: Sequence[uuid.UUID]) -> list[Issue]:
@@ -211,7 +244,9 @@ def summary_text(issues: Sequence[Issue], now: datetime | None = None) -> str:
     return "\n".join(lines)
 
 
-def _describe(asset: Asset, now: datetime) -> tuple[str, str, str, str]:
+def _describe(
+    asset: Asset, now: datetime, admin_path: str | None = None
+) -> tuple[str, str, str, str]:
     """Escaped station and unit text, the state label and the links of one unit."""
     label = REGISTRY[asset.asset_type].label
     name = asset.short_description
@@ -219,7 +254,7 @@ def _describe(asset: Asset, now: datetime) -> tuple[str, str, str, str]:
     base = settings.FRONTEND_BASE_URL.rstrip("/")
     links = [_link(f"{base}/station/{asset.station_id}/unit/{asset.pk}", "Unit page")]
     if settings.TELEGRAM_TLD:
-        admin = reverse("admin:operation_asset_change", args=[asset.pk])
+        admin = admin_path or reverse("admin:operation_asset_change", args=[asset.pk])
         links.append(
             _link(f"{settings.TELEGRAM_TLD.rstrip('/')}{admin}", "Django admin")
         )
@@ -258,17 +293,36 @@ def _still_true(
         return issue.filter(needs_review=True).exists()
     if trigger == AlertTrigger.RIDER_ADDED_UNIT:
         return asset.source == AssetSource.RIDER and not asset.is_verified
+    if trigger == AlertTrigger.NOTE_FLAGGED:  # still under To review
+        return (
+            board.pending_flags()
+            .filter(report_id=_row_id(entry_id), report__asset_id=asset.pk)
+            .exists()
+        )
+    if trigger == AlertTrigger.NOTE_HIDDEN:  # still hidden, and by flags
+        return Report.all_objects.filter(
+            pk=_row_id(entry_id),
+            asset_id=asset.pk,
+            note_hidden_at__isnull=False,
+            note_hidden_by__isnull=True,
+            reviewed_at__isnull=True,
+        ).exists()
     # TEAM_MARK_CLAIM: the claim is live and the mark still stands
     return (
         asset.status == AssetStatus.UNDER_MAINTENANCE
         and entry_id is not None
         and Report.available_objects.filter(
-            pk=uuid.UUID(entry_id.removeprefix("r:")),
+            pk=_row_id(entry_id),
             asset_id=asset.pk,
             issue__isnull=True,
             type=ReportType.RESOLUTION,
         ).exists()
     )
+
+
+def _row_id(entry_id: str | None) -> uuid.UUID | None:
+    """The report row of `"r:<uuid>"`."""
+    return uuid.UUID(entry_id.removeprefix("r:")) if entry_id else None
 
 
 def _state(asset: Asset, now: datetime) -> str:

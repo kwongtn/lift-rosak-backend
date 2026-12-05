@@ -10,6 +10,20 @@
 
 ## Traps
 
+### [2026-12-06] telegram_provider: a disabled or deleted account kept working through Telegram
+
+**Problem**: A linked Telegram ID went on acting for its account after the Firebase account was disabled or deleted: `/spot`, `/delete`, `/link`, `/deletelink`, `/fav`, `/approve`, photo replies, `/verify` and `/unlink` found the account by `telegram_id` or code and asked nothing else.
+**Root Cause**: A Telegram update carries no Firebase token, and nothing asked Firebase about the linked account.
+**Fix**: `telegram_provider/accounts.py::account_enabled` (Firebase `get_user`, 5 s limit, every error refuses, no cache). Commands take their account from `handlers._sender_account`; `/verify`, `/unlink`, `media` and the moderator buttons check it too. Tests: `telegram_provider/test_account_check.py`.
+**Prevention**: Any way in that acts for an account without that account's token must ask whether the account is still enabled, and refuse when it cannot tell.
+
+### [2026-12-06] telegram_provider: gaps in the moderator buttons found by review
+
+- Two redraws of one message could cross and leave the older text showing: `asset_alerts.draw` now queues another when the row's version moved on while it edited. A queued job that skips on "already drawn" also needs a way to hear that what is drawn is old.
+- A passing failure of a tap's one-try redraw told the admin chat although a redraw was queued (`ping_admin=False` there). An alert belongs to the last try, not the first.
+- A deleted message was edited again at each change and told the admin chat each time: "message to edit not found" now drops the row. Some provider errors are final: name them, do not retry or report them.
+- `/unlink` for a deleted Firebase account said "try again later" for ever: the reply now says a site admin can unlink. A refusal that can be permanent needs a way out.
+
 ### [2026-12-06] reporting: taking a note back also took back its review
 
 **Problem**: A writer could undo or "Remove my note" a flagged or hidden note: its flags left To review, and after an undo the same text could be sent again, shown and unflagged.

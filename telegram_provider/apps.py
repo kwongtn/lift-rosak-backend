@@ -8,7 +8,13 @@ from django.apps import AppConfig
 from django.conf import settings
 from telegram import Update
 from telegram.error import TelegramError
-from telegram.ext import Application, CommandHandler, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    MessageHandler,
+    filters,
+)
 
 if TYPE_CHECKING:
     from telegram import Bot
@@ -170,6 +176,7 @@ class ASGILifespanSignalHandler:
             timeout=settings.TELEGRAM_HTTPX_TIMEOUT,
         )
 
+        from telegram_provider import asset_handlers
         from telegram_provider.handlers import (
             approve,
             dad_joke,
@@ -249,6 +256,12 @@ class ASGILifespanSignalHandler:
                 media,
             )
         )
+        # the buttons on the station equipment alerts
+        ptb_application.add_handler(
+            CallbackQueryHandler(
+                asset_handlers.moderator_button, pattern=asset_handlers.PATTERN
+            )
+        )
 
         ptb_application.add_error_handler(error_handler)
 
@@ -262,6 +275,8 @@ class TelegramProviderConfig(AppConfig):
     name = "telegram_provider"
 
     def ready(self):
+        from telegram_provider import signals  # noqa: F401 - connects the receivers
+
         if not settings.TELEGRAM_BOT_TOKEN or not settings.TELEGRAM_TLD:
             logger.warning(
                 "TELEGRAM_BOT_TOKEN and/or TELEGRAM_TLD not configured, "

@@ -201,7 +201,13 @@ class DeletePathTests(SpottingPhotoTestCase):
         message.reply_to_message.chat.id = -100
         message.reply_html = AsyncMock()
         update = MagicMock(name="update", message=message)
-        with patch("telegram_provider.handlers.retry_on_error", new_callable=AsyncMock):
+        with (
+            patch("telegram_provider.handlers.retry_on_error", new_callable=AsyncMock),
+            patch(
+                "telegram_provider.handlers.account_enabled",
+                AsyncMock(return_value=True),
+            ),
+        ):
             async_to_sync(tg_handlers.delete)(update, MagicMock(name="context"))
         return message
 

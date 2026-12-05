@@ -39,6 +39,7 @@ from spotting.enums import (
     SpottingWheelStatus,
 )
 from spotting.models import Event, EventSource
+from telegram_provider.accounts import account_enabled
 from telegram_provider.models import (
     TelegramLogs,
     TelegramSocialMediaLinkLog,
@@ -162,6 +163,13 @@ VERIFY_TOO_MANY_TEXT = (
     "Too many verification attempts. Please wait 15 minutes, then request a new "
     "code and try again."
 )
+# For a disabled, deleted or unreachable Firebase account. It says nothing about why.
+ACCOUNT_REFUSED_TEXT = "Sorry, I cannot do that right now. Please try again later."
+# /unlink only: a deleted account is refused for ever, so name the way out.
+UNLINK_REFUSED_TEXT = (
+    f"{ACCOUNT_REFUSED_TEXT} A site admin can also unlink this Telegram account: "
+    f'see <a href="{VERIFY_WIKI_URL}">our wiki</a> to ask one.'
+)
 
 
 class VerifyOutcome(enum.Enum):
@@ -216,13 +224,23 @@ async def _verify_attempt_allowed(telegram_id: int) -> bool:
     return overall <= VERIFY_ATTEMPTS_OVERALL
 
 
-def _link_telegram_account(
-    code: int, telegram_id: str
-) -> tuple[VerifyOutcome, User | None]:
+def _live_codes(code: int):
     cutoff = now() - timedelta(minutes=settings.VERIFICATION_CODE_EXPIRE_MINUTES)
-    code_obj = UserVerificationCode.objects.filter(
-        code=code, created__gt=cutoff
-    ).first()
+    return UserVerificationCode.objects.filter(code=code, created__gt=cutoff)
+
+
+async def _enabled_code_owner(code: int) -> int | None:
+    """The ID of the account a live code belongs to, if that account may act."""
+    code_obj = await _live_codes(code).select_related("user").afirst()
+    if code_obj is None or not await account_enabled(code_obj.user):
+        return None
+    return code_obj.user_id
+
+
+def _link_telegram_account(
+    code: int, telegram_id: str, allowed_user_id: int | None
+) -> tuple[VerifyOutcome, User | None]:
+    code_obj = _live_codes(code).first()
     if code_obj is None:
         return VerifyOutcome.INVALID, None
 
@@ -233,7 +251,8 @@ def _link_telegram_account(
         # Claim the code: only the caller whose delete removes it goes on, so two
         # Telegram IDs never both use one code. It is used up whatever follows.
         claimed, _ = UserVerificationCode.objects.filter(id=code_obj.id).delete()
-        if not claimed:
+        # A refused account's code is used up too and answered like a wrong one.
+        if not claimed or user.id != allowed_user_id:
             return VerifyOutcome.INVALID, None
         if User.objects.filter(telegram_id=telegram_id).exclude(id=user.id).exists():
             return VerifyOutcome.TELEGRAM_ID_LINKED_ELSEWHERE, user
@@ -302,8 +321,10 @@ async def verify(update: Update, context) -> None:
         await message.reply_html(text=VERIFY_TOO_MANY_TEXT)
         return
 
+    # Asked before the code is claimed, so no row lock waits on Firebase.
+    allowed_user_id = await _enabled_code_owner(int(code))
     outcome, user = await sync_to_async(_link_telegram_account)(
-        int(code), str(sender.id)
+        int(code), str(sender.id), allowed_user_id
     )
     # Only now: the link is saved and the code deleted.
     await message.reply_html(text=_verify_reply(outcome, user))
@@ -320,10 +341,15 @@ async def unlink(update: Update, context) -> None:
         )
         return
 
-    unlinked = await User.objects.filter(telegram_id=str(message.from_user.id)).aupdate(
+    linked = User.objects.filter(telegram_id=str(message.from_user.id))
+    user = await linked.afirst()
+    if user is not None and not await account_enabled(user):
+        await message.reply_html(text=UNLINK_REFUSED_TEXT)
+        return
+
+    if user is not None and await linked.filter(pk=user.pk).aupdate(
         telegram_id=None, modified=now()
-    )
-    if unlinked:
+    ):
         await message.reply_html(
             text=(
                 "Done: this Telegram account is no longer linked to a TranSPOT "
@@ -348,15 +374,31 @@ async def help_spotting(update: Update, context) -> None:
     )
 
 
-async def delete(update: Update, context) -> None:
-    # Check if user has verified account
-    user = await User.objects.filter(telegram_id=update.message.from_user.id).afirst()
+async def _sender_account(message) -> User | None:
+    """The account the sender acts as, or None after replying why not.
 
-    # If no, send error and ask user to verify before proceeding
+    The one way a command learns who is asking, so that none can skip the account
+    check (`accounts.account_enabled`). An edited command has no `message` and is
+    ignored.
+    """
+    if message is None or message.from_user is None:
+        return None
+    user = await User.objects.filter(telegram_id=message.from_user.id).afirst()
     if user is None:
-        await update.message.reply_html(
+        # Ask the user to verify before proceeding.
+        await message.reply_html(
             text=f'Please use the <code>/verify [code]</code> command to verify your telegram account before proceeding. You may obtain the code from the <a href="{env_url_dict.get(settings.ENVIRONMENT)}">TranSPOT</a> site, or visit <a href="https://github.com/kwongtn/rosak_firebase/wiki/Linking-to-Telegram">our wiki</a> for a detailed tutorial.'
         )
+        return None
+    if not await account_enabled(user):
+        await message.reply_html(text=ACCOUNT_REFUSED_TEXT)
+        return None
+    return user
+
+
+async def delete(update: Update, context) -> None:
+    user = await _sender_account(update.message)
+    if user is None:
         return
 
     # Check if is a reply for another message
@@ -413,14 +455,8 @@ def vehicle_number_match_key(vehicle_number: str) -> str:
 
 
 async def spot(update: Update, context) -> None:
-    # Check if user has verified account
-    user = await User.objects.filter(telegram_id=update.message.from_user.id).afirst()
-
-    # If no, send error and ask user to verify before proceeding
+    user = await _sender_account(update.message)
     if user is None:
-        await update.message.reply_html(
-            text=f'Please use the <code>/verify [code]</code> command to verify your telegram account before proceeding. You may obtain the code from the <a href="{env_url_dict.get(settings.ENVIRONMENT)}">TranSPOT</a> site, or visit <a href="https://github.com/kwongtn/rosak_firebase/wiki/Linking-to-Telegram">our wiki</a> for a detailed tutorial.'
-        )
         return
 
     # Else, parse syntax
@@ -546,14 +582,8 @@ async def spot(update: Update, context) -> None:
 
 
 async def submit_link(update: Update, context) -> None:
-    # Check if user has verified account
-    user = await User.objects.filter(telegram_id=update.message.from_user.id).afirst()
-
-    # If no, send error and ask user to verify before proceeding
+    user = await _sender_account(update.message)
     if user is None:
-        await update.message.reply_html(
-            text=f'Please use the <code>/verify [code]</code> command to verify your telegram account before proceeding. You may obtain the code from the <a href="{env_url_dict.get(settings.ENVIRONMENT)}">TranSPOT</a> site, or visit <a href="https://github.com/kwongtn/rosak_firebase/wiki/Linking-to-Telegram">our wiki</a> for a detailed tutorial.'
-        )
         return
 
     # Else, parse syntax
@@ -683,14 +713,8 @@ async def submit_link(update: Update, context) -> None:
 
 
 async def delete_link(update: Update, context) -> None:
-    # Check if user has verified account
-    user = await User.objects.filter(telegram_id=update.message.from_user.id).afirst()
-
-    # If no, send error and ask user to verify before proceeding
+    user = await _sender_account(update.message)
     if user is None:
-        await update.message.reply_html(
-            text=f'Please use the <code>/verify [code]</code> command to verify your telegram account before proceeding. You may obtain the code from the <a href="{env_url_dict.get(settings.ENVIRONMENT)}">TranSPOT</a> site, or visit <a href="https://github.com/kwongtn/rosak_firebase/wiki/Linking-to-Telegram">our wiki</a> for a detailed tutorial.'
-        )
         return
 
     # Check if is a reply for another message
@@ -790,14 +814,8 @@ async def spotting_today(update: Update, context) -> None:
 
 
 async def favourite_vehicle(update: Update, context) -> None:
-    # Check if user has verified account
-    user = await User.objects.filter(telegram_id=update.message.from_user.id).afirst()
-
-    # If no, send error and ask user to verify before proceeding
+    user = await _sender_account(update.message)
     if user is None:
-        await update.message.reply_html(
-            text=f'Please use the <code>/verify [code]</code> command to verify your telegram account before proceeding. You may obtain the code from the <a href="{env_url_dict.get(settings.ENVIRONMENT)}">TranSPOT</a> site, or visit <a href="https://github.com/kwongtn/rosak_firebase/wiki/Linking-to-Telegram">our wiki</a> for a detailed tutorial.'
-        )
         return
 
     line = await Line.objects.filter(
@@ -911,7 +929,9 @@ async def media(update: Update, context) -> None:
         .select_related("spotting_event__reporter")
         .afirst()
     )
-    if spot_log is None:
+    # A refused account is ignored silently too, like every other message this
+    # handler does not act on.
+    if spot_log is None or not await account_enabled(spot_log.spotting_event.reporter):
         return
     event = spot_log.spotting_event
     user = event.reporter
@@ -1046,17 +1066,8 @@ async def media(update: Update, context) -> None:
 
 async def approve(update: Update, context) -> None:
     message = update.message
-    if message is None:
-        return
-
-    # Check if user has verified account
-    user = await User.objects.filter(telegram_id=message.from_user.id).afirst()
-
-    # If no, send error and ask user to verify before proceeding
+    user = await _sender_account(message)
     if user is None:
-        await message.reply_html(
-            text=f'Please use the <code>/verify [code]</code> command to verify your telegram account before proceeding. You may obtain the code from the <a href="{env_url_dict.get(settings.ENVIRONMENT)}">TranSPOT</a> site, or visit <a href="https://github.com/kwongtn/rosak_firebase/wiki/Linking-to-Telegram">our wiki</a> for a detailed tutorial.'
-        )
         return
 
     from rosak.permissions import has_admin_claim

@@ -114,6 +114,7 @@ class LineChatTestCase(TestCase):
         )
 
 
+@patch("telegram_provider.handlers.account_enabled", AsyncMock(return_value=True))
 class MediaReplyTests(LineChatTestCase):
     def setUp(self):
         super().setUp()
@@ -273,6 +274,7 @@ class HelpSpottingTests(TestCase):
         self.assertIn("/spot", text)
 
 
+@patch("telegram_provider.handlers.account_enabled", AsyncMock(return_value=True))
 class ProvenanceIsChatScopedTests(LineChatTestCase):
     """The newest log row with the same message id belongs to another chat."""
 

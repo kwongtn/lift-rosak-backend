@@ -1,5 +1,6 @@
 import logging
 import uuid
+from typing import TYPE_CHECKING
 
 from asgiref.sync import async_to_sync
 from django.conf import settings
@@ -10,6 +11,9 @@ from reporting.models import Issue
 from reporting.services import alerts, faults
 from reporting.services.alerts import AlertTrigger
 from rosak.celery import app as celery_app
+
+if TYPE_CHECKING:
+    from telegram import InlineKeyboardMarkup, Message
 
 logger = logging.getLogger(__name__)
 
@@ -61,18 +65,20 @@ def send_moderator_alert(
 ) -> bool:
     """Send one moderator alert (`reporting.services.alerts`), reading the state as it
     is now. Sends nothing when the chat is unset, nothing is left to say, or this
-    alert went out already. A dropped database connection before the send is retried
-    at most 3 times; the send itself is never retried here (`send_message` retries
-    and dead-letters). Returns whether a message went out."""
+    alert went out already. While `TELEGRAM_WEBHOOK_SECRET` is set the message is
+    kept as an `AssetAlert` and may carry buttons (`telegram_provider/asset_alerts.py`).
+    A dropped database connection before the send is retried at most 3 times; the
+    send itself is never retried here (`send_message` retries and dead-letters).
+    Returns whether a message went out."""
     chat_id = settings.TELEGRAM_MODERATOR_CHAT_ID
     if not chat_id:
         return False
-    text = alerts.alert_text(
-        AlertTrigger(trigger),
-        asset_id=asset_id,
-        issue_id=uuid.UUID(issue_id) if issue_id else None,
-        entry_id=entry_id,
-    )
+    about = {
+        "asset_id": asset_id,
+        "issue_id": uuid.UUID(issue_id) if issue_id else None,
+        "entry_id": entry_id,
+    }
+    text = alerts.alert_text(AlertTrigger(trigger), **about)
     if text is None:
         return False
     key = f"asset-alert:{trigger}:{issue_id or asset_id}"
@@ -87,12 +93,29 @@ def send_moderator_alert(
             .first()
         )
         key += f":{reviewed.isoformat() if reviewed else 'never'}"
+    elif trigger in alerts.NOTE_TRIGGERS:
+        key = f"asset-alert:{trigger}:{entry_id}"
     if not _first_time(key, seconds):
         return False
-    sent = _send(chat_id, text, f"{trigger} for asset {asset_id}")
-    if not sent:
+    alert_id = keyboard = None
+    if settings.TELEGRAM_WEBHOOK_SECRET:
+        from telegram_provider import asset_alerts  # reporting -> telegram_provider
+
+        try:
+            prepared = asset_alerts.prepare(AlertTrigger(trigger), **about)
+        except Exception:
+            _release([key])  # nothing went out, so a retry or the next alert sends
+            raise
+        if prepared is None:
+            _release([key])
+            return False
+        alert_id, text, keyboard = prepared
+    message = _send(chat_id, text, f"{trigger} for asset {asset_id}", keyboard)
+    if message is None:
         _release([key])
-    return sent
+    if alert_id is not None:
+        asset_alerts.record_send(alert_id, message)
+    return message is not None
 
 
 @celery_app.task(name="reporting.tasks.send_quiet_close_summary", **ALERT_TASK_OPTIONS)
@@ -109,31 +132,34 @@ def send_quiet_close_summary(self, issue_ids: list[str]) -> bool:
     issues = [issue for issue in closed if _first_time(keys[issue.pk])]
     if not issues:
         return False
-    sent = _send(chat_id, alerts.summary_text(issues), "summary of 72-hour closes")
-    if not sent:
+    message = _send(chat_id, alerts.summary_text(issues), "summary of 72-hour closes")
+    if message is None:
         _release([keys[issue.pk] for issue in issues])
-    return sent
+    return message is not None
 
 
-def _send(chat_id: str, text: str, what: str) -> bool:
+def _send(
+    chat_id: str, text: str, what: str, keyboard: "InlineKeyboardMarkup | None" = None
+) -> "Message | None":
+    """The sent message, or None when it did not go out."""
     from telegram import LinkPreviewOptions
 
     from telegram_provider.utils import send_message  # reporting -> telegram_provider
 
     try:
-        sent = async_to_sync(send_message)(
+        message = async_to_sync(send_message)(
             chat_id,
             text,
             parse_mode="HTML",
             link_preview_options=LinkPreviewOptions(is_disabled=True),
+            **({"reply_markup": keyboard} if keyboard else {}),
         )
     except Exception as exc:  # boundary: its text can hold the bot token
         logger.error("Moderator alert %s failed: %s", what, type(exc).__name__)
-        return False
-    if sent is None:
+        return None
+    if message is None:
         logger.warning("Moderator alert %s was dead-lettered", what)
-        return False
-    return True
+    return message
 
 
 def _first_time(key: str, seconds: int = ALERT_SENT_SECONDS) -> bool:
