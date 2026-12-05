@@ -10,6 +10,13 @@
 
 ## Traps
 
+### [2026-12-05] reporting: a unit shown again by a rider sent no moderator alert
+
+**Issue**: When a rider added a unit that exactly matched a hidden rider unit, the service showed the hidden unit again but sent no "Unit added by a rider" alert, although riders saw a unit appear (product spec 7.10). Had it been sent, the dedupe key `asset-alert:RIDER_ADDED_UNIT:<asset id>` (30 days) would have silenced it after the unit's first alert.
+**Cause**: The alert was queued only when a row was created (`if added:`), and the alert carried no issue, so its key was per unit.
+**Fix**: `_report_new_unit` queues `RIDER_ADDED_UNIT` after every successful add, with the issue the add opened; the task's key is then per issue (`reporting/services/faults.py`, `65e7349`).
+**Prevention**: For an alert that can rightly recur on the same object, key its dedupe on the event (the issue), not on the object. Test the second occurrence through the real task and a fresh cache, as `ShownAgainAlertTests` does.
+
 ### [2026-12-05] Postgres: an advisory lock taken inside a rolled-back savepoint is released
 
 **Problem**: The retract-all confirmation ran `retract_all_by_user(dry_run=True)` inside an outer `transaction.atomic()`, compared it with the page, then ran the real retraction, assuming the dry run's `pg_advisory_xact_lock`s stayed held. They did not: other writes could commit between the check and the retraction, which then did more than the page showed.
