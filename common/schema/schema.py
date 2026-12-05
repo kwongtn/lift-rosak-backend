@@ -3,6 +3,7 @@ from uuid import UUID
 
 import strawberry
 import strawberry_django
+from asgiref.sync import sync_to_async
 from django.db.models import Count
 from django.db.models.functions import ExtractDay, ExtractMonth, ExtractYear
 from strawberry.relay import GlobalID
@@ -147,7 +148,4 @@ class CommonMutations:
     async def request_verification_code(self, info: Info) -> UserVerificationCodeScalar:
         user: User = info.context.user
 
-        code_obj: UserVerificationCode = await UserVerificationCode.objects.acreate(
-            user_id=user.id
-        )
-        return code_obj
+        return await sync_to_async(UserVerificationCode.issue_for_user)(user.id)

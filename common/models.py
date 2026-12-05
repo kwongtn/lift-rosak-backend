@@ -1,12 +1,12 @@
+import secrets
 import uuid
-from random import randint
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db import models
+from django.db import IntegrityError, models, transaction
 from django.db.models import Q
 from model_utils.models import TimeStampedModel, UUIDModel
 
@@ -199,8 +199,12 @@ class UserJejakTransaction(TimeStampedModel):
     )
 
 
-def get_verification_code():
-    return randint(100000, 999999)
+# Migration 0014 references this function by name: keep it.
+def get_verification_code() -> int:
+    return 100000 + secrets.randbelow(900000)
+
+
+VERIFICATION_CODE_DRAWS = 5
 
 
 class UserVerificationCode(TimeStampedModel):
@@ -210,6 +214,26 @@ class UserVerificationCode(TimeStampedModel):
         default=get_verification_code,
         validators=[MinValueValidator(100000), MaxValueValidator(999999)],
     )
+
+    @classmethod
+    def issue_for_user(cls, user_id: int) -> "UserVerificationCode":
+        """Replace the user's codes with one new code: one live code per user.
+
+        The user row is locked so two requests at once cannot both leave a code.
+        A code that collides with another user's live one is drawn again.
+        """
+        for draw in range(VERIFICATION_CODE_DRAWS):
+            try:
+                with transaction.atomic():
+                    User.objects.select_for_update().get(id=user_id)
+                    cls.objects.filter(user_id=user_id).delete()
+                    return cls.objects.create(
+                        user_id=user_id, code=get_verification_code()
+                    )
+            except IntegrityError:
+                if draw == VERIFICATION_CODE_DRAWS - 1:
+                    raise
+        raise RuntimeError("unreachable")  # the loop returns or raises
 
 
 class UserClearance(TimeStampedModel):

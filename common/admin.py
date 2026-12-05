@@ -121,6 +121,14 @@ class UserAdmin(admin.ModelAdmin):
         "free_credit_balance",
         "non_free_credit_balance",
     ]
+    actions = ["unlink_telegram"]
+
+    @admin.action(description="Unlink Telegram account")
+    def unlink_telegram(self, request, queryset) -> None:
+        # NULL, not "": clearing the field in the form saves "", and the column is
+        # unique, so a second user cleared that way fails to save.
+        count = queryset.update(telegram_id=None)
+        self.message_user(request, f"Unlinked Telegram from {count} user(s).")
 
 
 class UserJejakTransactionAdmin(admin.ModelAdmin):

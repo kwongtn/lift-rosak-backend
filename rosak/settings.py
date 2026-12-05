@@ -15,7 +15,7 @@ from pathlib import Path
 
 from corsheaders.defaults import default_headers
 
-from rosak.sentry import filter_transactions
+from rosak.sentry import event_scrubber, filter_transactions
 from rosak.util import strtobool
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -183,6 +183,7 @@ if DEBUG is not True:
         # If you wish to associate users to errors (assuming you are using
         # django.contrib.auth) you may enable sending PII data.
         send_default_pii=True,
+        event_scrubber=event_scrubber,
         profiles_sample_rate=float(
             os.environ.get("SENTRY_PROFILES_SAMPLING_RATE", "1.0")
         ),
@@ -495,7 +496,8 @@ AWS_S3_OBJECT_PARAMETERS = {
 
 MEDIA_URL = f"{AWS_S3_ENDPOINT_URL}/{AWS_STORAGE_BUCKET_NAME}/media/"
 
-VERIFICATION_CODE_EXPIRE_MINUTES = 1
+# Read by the /verify handler and by the cleanup_expired_verification_codes sweep.
+VERIFICATION_CODE_EXPIRE_MINUTES = 5
 
 # RapidAPI Stuff
 RAPID_API_KEY = os.environ.get("RAPID_API_KEY", "")
@@ -505,6 +507,9 @@ RAPID_API_NSFW_THRESHOLD = 0.5
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", None)
 TELEGRAM_TLD = os.environ.get("TELEGRAM_TLD", None)
+# Telegram sends it back in X-Telegram-Bot-Api-Secret-Token on every webhook call.
+# Empty: the webhook accepts unsigned requests (see telegram_provider.apps).
+TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
 TELEGRAM_ADMIN_CHAT_ID = os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "")
 TELEGRAM_CLEANUP_DAYS = int(os.environ.get("TELEGRAM_CLEANUP_DAYS", "30"))
 TELEGRAM_HTTPX_TIMEOUT = float(os.environ.get("TELEGRAM_HTTPX_TIMEOUT", "30"))

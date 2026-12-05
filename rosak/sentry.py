@@ -1,5 +1,15 @@
 from urllib.parse import urlparse
 
+from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
+
+# Sentry's default scrubber, plus the Telegram webhook secret header: with
+# send_default_pii=True every request header (this one included) is sent with each
+# error and transaction. Keep send_default_pii here equal to the one in settings.py.
+event_scrubber = EventScrubber(
+    denylist=[*DEFAULT_DENYLIST, "x-telegram-bot-api-secret-token"],
+    send_default_pii=True,
+)
+
 
 def filter_transactions(event, hint):
     url_string = event["request"]["url"]

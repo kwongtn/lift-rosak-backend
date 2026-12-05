@@ -1,21 +1,27 @@
 import asyncio
+import enum
 import html
 import json
 import logging
+import re
 import traceback
 from argparse import ArgumentError
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 import requests
 from asgiref.sync import sync_to_async
 from django.conf import settings
+from django.core.cache import cache, caches
+from django.core.cache.backends.dummy import DummyCache
 from django.core.files import File
 from django.core.files.base import ContentFile
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
+from django.utils.timezone import now
 from telegram import Update
-from telegram.constants import ReactionEmoji
+from telegram.constants import ChatType, ReactionEmoji
 
 from common.enums import ClearanceType, TemporaryMediaStatus, TemporaryMediaType
 from common.exif import strip_gps
@@ -135,39 +141,199 @@ async def ping(update: Update, context) -> None:
         print(e)
 
 
+VERIFY_CODE_PATTERN = re.compile(r"[0-9]{6}")  # \d would also match other scripts
+VERIFY_ATTEMPT_WINDOW_SECONDS = 15 * 60
+VERIFY_ATTEMPTS_PER_TELEGRAM_ID = 5
+VERIFY_ATTEMPTS_OVERALL = 60
+
+VERIFY_WIKI_URL = "https://github.com/kwongtn/rosak_firebase/wiki/Linking-to-Telegram"
+VERIFY_SYNTAX_TEXT = (
+    "Please submit according to the following syntax:\n"
+    "<code>/verify [6 digit code]</code> \n"
+    f'The code is a 6 digit number obtainable from the side panel at the <a href="https://community.mlptf.org.my">TranSPOT</a> site, or you may visit <a href="{VERIFY_WIKI_URL}">our wiki</a> for a detailed tutorial.'
+)
+VERIFY_PRIVATE_ONLY_TEXT = (
+    "For your safety, <code>/verify</code> only works in a private chat with me. "
+    "If that code was valid, it no longer works: request a new code on the "
+    '<a href="https://community.mlptf.org.my">TranSPOT</a> site and send it to me '
+    "in a private chat."
+)
+VERIFY_TOO_MANY_TEXT = (
+    "Too many verification attempts. Please wait 15 minutes, then request a new "
+    "code and try again."
+)
+
+
+class VerifyOutcome(enum.Enum):
+    LINKED = enum.auto()
+    INVALID = enum.auto()
+    TELEGRAM_ID_LINKED_ELSEWHERE = enum.auto()
+    ACCOUNT_LINKED_ELSEWHERE = enum.auto()
+
+
+def _count_verify_attempt(key: str) -> int:
+    """Count one attempt in a window that starts at the window's first attempt."""
+    cache.add(key, 0, timeout=VERIFY_ATTEMPT_WINDOW_SECONDS)
+    # The sync incr is atomic and keeps the expiry; BaseCache.aincr is a get then
+    # a set, which loses concurrent counts and resets the window.
+    count = cache.incr(key)
+    if count == 1:
+        # Redis incr is EXISTS then INCR: a key that expired in between comes back
+        # with no expiry, and would then count for ever.
+        cache.touch(key, VERIFY_ATTEMPT_WINDOW_SECONDS)
+    return count
+
+
+async def _verify_attempt_allowed(telegram_id: int) -> bool:
+    """Count one /verify attempt, per Telegram ID and then overall.
+
+    False when either limit is passed, or when the cache fails (fail closed). An
+    ID over its own limit stops before the overall count, so one ID cannot use
+    up everyone's attempts.
+    """
+    if isinstance(caches["default"], DummyCache):
+        # Local DEBUG runs swap the cache for DummyCache, which stores nothing and
+        # whose incr raises ValueError: there is nothing to count with.
+        return True
+    try:
+        per_id = await sync_to_async(_count_verify_attempt)(
+            f"telegram-verify-attempts:{telegram_id}"
+        )
+        if per_id > VERIFY_ATTEMPTS_PER_TELEGRAM_ID:
+            return False
+        overall = await sync_to_async(_count_verify_attempt)(
+            "telegram-verify-attempts:all"
+        )
+    except Exception:
+        logger.exception("Could not count a /verify attempt, so it was refused.")
+        return False
+    if overall == VERIFY_ATTEMPTS_OVERALL + 1:  # once per window
+        logger.error(
+            f"The overall /verify limit ({VERIFY_ATTEMPTS_OVERALL} attempts in "
+            f"{VERIFY_ATTEMPT_WINDOW_SECONDS // 60} minutes) was reached: nobody "
+            "can link a Telegram account until the window ends."
+        )
+    return overall <= VERIFY_ATTEMPTS_OVERALL
+
+
+def _link_telegram_account(
+    code: int, telegram_id: str
+) -> tuple[VerifyOutcome, User | None]:
+    cutoff = now() - timedelta(minutes=settings.VERIFICATION_CODE_EXPIRE_MINUTES)
+    code_obj = UserVerificationCode.objects.filter(
+        code=code, created__gt=cutoff
+    ).first()
+    if code_obj is None:
+        return VerifyOutcome.INVALID, None
+
+    with transaction.atomic():
+        # The account first, as UserVerificationCode.issue_for_user does, so the
+        # two paths take their locks in one order and cannot deadlock.
+        user = User.objects.select_for_update().get(id=code_obj.user_id)
+        # Claim the code: only the caller whose delete removes it goes on, so two
+        # Telegram IDs never both use one code. It is used up whatever follows.
+        claimed, _ = UserVerificationCode.objects.filter(id=code_obj.id).delete()
+        if not claimed:
+            return VerifyOutcome.INVALID, None
+        if User.objects.filter(telegram_id=telegram_id).exclude(id=user.id).exists():
+            return VerifyOutcome.TELEGRAM_ID_LINKED_ELSEWHERE, user
+        if user.telegram_id and user.telegram_id != telegram_id:
+            return VerifyOutcome.ACCOUNT_LINKED_ELSEWHERE, user
+        user.telegram_id = telegram_id
+        try:
+            with transaction.atomic():
+                user.save(update_fields=["telegram_id"])
+        except IntegrityError:
+            # Another account took this Telegram ID after the check above.
+            return VerifyOutcome.TELEGRAM_ID_LINKED_ELSEWHERE, user
+    return VerifyOutcome.LINKED, user
+
+
+def _verify_reply(outcome: VerifyOutcome, user: User | None) -> str:
+    if outcome is VerifyOutcome.LINKED and user is not None:
+        return f"🎉 Success! Account linked to <code>{html.escape(user.display_name)}</code>. Happy spotting!"
+    if outcome is VerifyOutcome.TELEGRAM_ID_LINKED_ELSEWHERE:
+        return (
+            "This Telegram account is already linked to a different TranSPOT "
+            "account. Send <code>/unlink</code> here first, then request a new "
+            "code and try again."
+        )
+    if outcome is VerifyOutcome.ACCOUNT_LINKED_ELSEWHERE:
+        return (
+            "That TranSPOT account is already linked to another Telegram account. "
+            "Send <code>/unlink</code> to me from that other Telegram account "
+            "first, then request a new code and try again. If you no longer have "
+            f'it, see <a href="{VERIFY_WIKI_URL}">our wiki</a> to ask an admin.'
+        )
+    return (
+        "Verification code is invalid or has expired (a code lasts "
+        f"{settings.VERIFICATION_CODE_EXPIRE_MINUTES} minutes). Please request a "
+        "new code and try again."
+    )
+
+
 async def verify(update: Update, context) -> None:
-    splitted = update.message.text.split(" ")
-    if len(splitted) != 2 or len(splitted[1]) != 6:
-        await update.message.reply_html(
+    message = update.message
+    # Command handlers also fire on edited messages, which have no `message`.
+    if message is None or message.from_user is None:
+        return
+    sender = message.from_user
+
+    parts = (message.text or "").split()
+    code = parts[1] if len(parts) == 2 else ""
+    well_formed = VERIFY_CODE_PATTERN.fullmatch(code) is not None
+
+    if message.chat.type != ChatType.PRIVATE:
+        if well_formed:
+            # Everyone in the chat has seen this code: burn it, even over the
+            # limit. The attempt still counts against both limits.
+            await UserVerificationCode.objects.filter(code=int(code)).adelete()
+            await _verify_attempt_allowed(sender.id)
+        # One reply for every case, so a group learns nothing about which codes exist.
+        await message.reply_html(text=VERIFY_PRIVATE_ONLY_TEXT)
+        return
+
+    if not well_formed:
+        await message.reply_html(text=VERIFY_SYNTAX_TEXT)
+        return
+
+    # Counted before the code is checked.
+    if not await _verify_attempt_allowed(sender.id):
+        await message.reply_html(text=VERIFY_TOO_MANY_TEXT)
+        return
+
+    outcome, user = await sync_to_async(_link_telegram_account)(
+        int(code), str(sender.id)
+    )
+    # Only now: the link is saved and the code deleted.
+    await message.reply_html(text=_verify_reply(outcome, user))
+
+
+async def unlink(update: Update, context) -> None:
+    message = update.message
+    if message is None or message.from_user is None:
+        return
+
+    if message.chat.type != ChatType.PRIVATE:
+        await message.reply_html(
+            text="Please send <code>/unlink</code> to me in a private chat."
+        )
+        return
+
+    unlinked = await User.objects.filter(telegram_id=str(message.from_user.id)).aupdate(
+        telegram_id=None, modified=now()
+    )
+    if unlinked:
+        await message.reply_html(
             text=(
-                "Please submit according to the following syntax:\n"
-                "<code>/verify [6 digit code]</code> \n"
-                'The code is a 6 digit number obtainable from the side panel at the <a href="https://community.mlptf.org.my">TranSPOT</a> site, or you may visit <a href="https://github.com/kwongtn/rosak_firebase/wiki/Linking-to-Telegram">our wiki<a/> for a detailed tutorial.'
+                "Done: this Telegram account is no longer linked to a TranSPOT "
+                "account. Send <code>/verify [code]</code> to link it again."
             )
         )
-        return
-
-    code = update.message.text.split(" ")[1]
-
-    # If code is invalid, send an error
-    code_obj = await UserVerificationCode.objects.filter(code=int(code)).afirst()
-    if code_obj is None:
-        await update.message.reply_html(
-            text="Verification code is invalid. Please try again."
+    else:
+        await message.reply_html(
+            text="This Telegram account is not linked to any TranSPOT account."
         )
-        return
-
-    # Else link to account
-    user: User = await User.objects.aget(id=code_obj.user_id)
-    user.telegram_id = update.message.from_user.id
-
-    await asyncio.gather(
-        user.asave(),
-        code_obj.adelete(),
-        update.message.reply_html(
-            text=f"🎉 Success! Account linked to <code>{user.display_name}</code>. Happy spotting!"
-        ),
-    )
 
 
 async def help_spotting(update: Update, context) -> None:
