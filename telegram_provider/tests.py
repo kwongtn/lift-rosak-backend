@@ -1423,7 +1423,8 @@ class LinkHandlerTests(TestCase):
 
 
 class MediaHandlerTests(TestCase):
-    """Coverage for the unrestricted photo/video handler (handlers.media).
+    """Coverage for the photo/video handler (handlers.media) once a message passes
+    its reply rule; test_media_reply.py covers the rule itself on real rows.
 
     Plain TestCase + asyncio.run(), mirroring LinkHandlerTests: the handler's
     async-ORM lookups would use a connection invisible to the TestCase
@@ -1452,17 +1453,11 @@ class MediaHandlerTests(TestCase):
     def _mock_handlers(self):
         with ExitStack() as stack:
             mocks = {}
-            mocks["user"] = stack.enter_context(
-                patch("telegram_provider.handlers.User")
+            mocks["spot_log"] = stack.enter_context(
+                patch("telegram_provider.handlers.TelegramSpottingEventLog")
             )
             mocks["line"] = stack.enter_context(
                 patch("telegram_provider.handlers.Line")
-            )
-            mocks["vehicle"] = stack.enter_context(
-                patch("telegram_provider.handlers.Vehicle")
-            )
-            mocks["event"] = stack.enter_context(
-                patch("telegram_provider.handlers.Event")
             )
             mocks["temp_media"] = stack.enter_context(
                 patch("telegram_provider.handlers.TemporaryMedia")
@@ -1497,7 +1492,9 @@ class MediaHandlerTests(TestCase):
         message.message_id = 777
         message.chat = MagicMock()
         message.chat.id = 123456
-        message.reply_to_message = None
+        # Media attaches only as a reply to the sender's own /spot.
+        message.reply_to_message = MagicMock(name="spot_message")
+        message.reply_to_message.message_id = 776
         message.reply_html = AsyncMock()
         message.set_reaction = AsyncMock()
 
@@ -1532,34 +1529,40 @@ class MediaHandlerTests(TestCase):
         context.bot.get_file = AsyncMock(return_value=self.tg_file)
         return context
 
-    def _stub_user(self, mocks, user):
-        mocks["user"].objects.filter.return_value.afirst = AsyncMock(return_value=user)
+    def _stub_spot_log(self, mocks, event):
+        log = None if event is None else MagicMock(spotting_event=event)
+        mocks[
+            "spot_log"
+        ].objects.filter.return_value.select_related.return_value.afirst = AsyncMock(
+            return_value=log
+        )
 
     def _stub_line(self, mocks, line):
-        mocks["line"].objects.filter.return_value.afirst = AsyncMock(return_value=line)
-
-    def _stub_event(self, mocks, event):
-        mocks[
-            "event"
-        ].objects.filter.return_value.order_by.return_value.afirst = AsyncMock(
-            return_value=event
+        mocks["line"].objects.filter.return_value.aexists = AsyncMock(
+            return_value=line is not None
         )
 
     def _stub_ready(self, mocks):
-        self._stub_user(mocks, self.user)
+        self.event.reporter = self.user
+        self._stub_spot_log(mocks, self.event)
         self._stub_line(mocks, self.line)
-        self._stub_event(mocks, self.event)
 
-    def test_not_verified_prompts_verify_and_creates_nothing(self):
+    def test_no_own_spot_replied_to_is_ignored_silently(self):
         update = self._make_update(photo=True, caption="hi")
         context = self._context()
 
         with self._mock_handlers() as mocks:
-            self._stub_user(mocks, None)
+            self._stub_spot_log(mocks, None)
             asyncio.run(media(update, context))
 
-        update.message.reply_html.assert_awaited_once()
-        self.assertIn("/verify", update.message.reply_html.await_args.kwargs["text"])
+        mocks["spot_log"].objects.filter.assert_called_once_with(
+            telegram_log__payload__message__message_id=776,
+            telegram_log__payload__message__chat__id=123456,
+            spotting_event__isnull=False,
+            spotting_event__reporter__telegram_id="12345",
+        )
+        update.message.reply_html.assert_not_awaited()
+        context.bot.get_file.assert_not_awaited()
         mocks["temp_media"].objects.acreate.assert_not_awaited()
         mocks["retry"].assert_not_awaited()
 
@@ -1568,31 +1571,12 @@ class MediaHandlerTests(TestCase):
         context = self._context()
 
         with self._mock_handlers() as mocks:
-            self._stub_user(mocks, self.user)
+            self._stub_ready(mocks)
             self._stub_line(mocks, None)
             asyncio.run(media(update, context))
 
         update.message.reply_html.assert_awaited_once_with(
             text="No line assigned for this channel."
-        )
-        mocks["temp_media"].objects.acreate.assert_not_awaited()
-        mocks["retry"].assert_not_awaited()
-
-    def test_no_recent_event_replies_and_creates_nothing(self):
-        update = self._make_update(photo=True)
-        context = self._context()
-
-        with self._mock_handlers() as mocks:
-            self._stub_user(mocks, self.user)
-            self._stub_line(mocks, self.line)
-            self._stub_event(mocks, None)
-            asyncio.run(media(update, context))
-
-        update.message.reply_html.assert_awaited_once_with(
-            text=(
-                "Please create a spotting entry first (e.g. /spot) "
-                "before uploading media."
-            )
         )
         mocks["temp_media"].objects.acreate.assert_not_awaited()
         mocks["retry"].assert_not_awaited()
@@ -1613,8 +1597,8 @@ class MediaHandlerTests(TestCase):
             update.message,
             "reply_html",
             text=(
-                "Media received, but uploads are currently disabled. "
-                "It will be published once uploads are re-enabled."
+                "Media received, but uploads are paused. It is kept, and is "
+                "reviewed when uploads resume before it can appear on the site."
             ),
         )
 
@@ -1751,7 +1735,7 @@ class MediaHandlerTests(TestCase):
             update.message, "set_reaction", ReactionEmoji.THUMBS_UP
         )
 
-    def test_unsupported_document_is_rejected_before_any_lookup(self):
+    def test_unsupported_document_is_rejected_before_any_download(self):
         document = MagicMock(name="document")
         document.mime_type = "application/pdf"
         document.file_id = "doc-file-id"
@@ -1761,13 +1745,15 @@ class MediaHandlerTests(TestCase):
         context = self._context()
 
         with self._mock_handlers() as mocks:
+            self._stub_ready(mocks)
             asyncio.run(media(update, context))
 
         update.message.reply_html.assert_awaited_once_with(
             text="Unsupported attachment type."
         )
         mocks["temp_media"].objects.acreate.assert_not_awaited()
-        mocks["user"].objects.filter.assert_not_called()
+        mocks["line"].objects.filter.assert_not_called()
+        context.bot.get_file.assert_not_awaited()
         mocks["retry"].assert_not_awaited()
 
 

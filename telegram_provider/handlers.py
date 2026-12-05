@@ -340,7 +340,11 @@ async def help_spotting(update: Update, context) -> None:
     parser = spotting_parser()
 
     await update.message.reply_html(
-        text=parser.format_help(),
+        text=parser.format_help()
+        + "\nPhotos and videos: send them as a <b>reply</b> to your own "
+        "<code>/spot</code> message in this chat, within "
+        f"{settings.TELEGRAM_CLEANUP_DAYS} days. Media sent any other way is "
+        "ignored.",
     )
 
 
@@ -508,7 +512,9 @@ async def spot(update: Update, context) -> None:
 
         telegram_log, _ = await asyncio.gather(
             TelegramLogs.objects.filter(
-                payload__message__message_id=update.message.message_id
+                payload__message__message_id=update.message.message_id,
+                # Message ids are per chat.
+                payload__message__chat__id=update.effective_chat.id,
             )
             .order_by("-id")
             .afirst(),
@@ -637,7 +643,9 @@ async def submit_link(update: Update, context) -> None:
         is_admin = await has_admin_claim(user)
         telegram_log, link = await asyncio.gather(
             TelegramLogs.objects.filter(
-                payload__message__message_id=update.message.message_id
+                payload__message__message_id=update.message.message_id,
+                # Message ids are per chat.
+                payload__message__chat__id=update.effective_chat.id,
             )
             .order_by("-id")
             .afirst(),
@@ -877,9 +885,36 @@ async def _download_without_gps(message, context, file_id, file_size) -> bytes |
 
 
 async def media(update: Update, context) -> None:
+    """Stage a photo or video sent as a reply to the sender's own `/spot`.
+
+    A line chat carries everyone's media; only a reply to your own `/spot` in this
+    chat says which spotting it documents. Anything else is ignored without a
+    query, a reply or a reaction.
+    """
     message = update.message
     if message is None:
         return
+
+    source = message.reply_to_message
+    if message.from_user is None or source is None:
+        return
+
+    # Message ids are per chat. The log row is purged with its Telegram log after
+    # TELEGRAM_CLEANUP_DAYS, so an older /spot no longer takes replies.
+    spot_log = (
+        await TelegramSpottingEventLog.objects.filter(
+            telegram_log__payload__message__message_id=source.message_id,
+            telegram_log__payload__message__chat__id=message.chat.id,
+            spotting_event__isnull=False,
+            spotting_event__reporter__telegram_id=str(message.from_user.id),
+        )
+        .select_related("spotting_event__reporter")
+        .afirst()
+    )
+    if spot_log is None:
+        return
+    event = spot_log.spotting_event
+    user = event.reporter
 
     width = None
     height = None
@@ -933,37 +968,12 @@ async def media(update: Update, context) -> None:
     else:
         return
 
-    # Check if user has verified account
-    user = await User.objects.filter(telegram_id=message.from_user.id).afirst()
-
-    # If no, send error and ask user to verify before proceeding
-    if user is None:
-        await message.reply_html(
-            text=f'Please use the <code>/verify [code]</code> command to verify your telegram account before proceeding. You may obtain the code from the <a href="{env_url_dict.get(settings.ENVIRONMENT)}">TranSPOT</a> site, or visit <a href="https://github.com/kwongtn/rosak_firebase/wiki/Linking-to-Telegram">our wiki</a> for a detailed tutorial.'
-        )
-        return
-
     uploads_disabled = not await sync_to_async(should_upload_media)()
 
-    line = await Line.objects.filter(
+    if not await Line.objects.filter(
         telegram_channel_id=update.effective_chat.id
-    ).afirst()
-
-    if line is None:
+    ).aexists():
         await message.reply_html(text="No line assigned for this channel.")
-        return
-
-    vehicles = Vehicle.objects.filter(lines__in=[line])
-    event = (
-        await Event.objects.filter(reporter_id=user.id, vehicle__in=vehicles)
-        .order_by("-created")
-        .afirst()
-    )
-
-    if event is None:
-        await message.reply_html(
-            text="Please create a spotting entry first (e.g. /spot) before uploading media."
-        )
         return
 
     content = await _download_without_gps(message, context, file_id, file_size)
@@ -1026,8 +1036,8 @@ async def media(update: Update, context) -> None:
             message,
             "reply_html",
             text=(
-                "Media received, but uploads are currently disabled. "
-                "It will be published once uploads are re-enabled."
+                "Media received, but uploads are paused. It is kept, and is "
+                "reviewed when uploads resume before it can appear on the site."
             ),
         )
     else:
