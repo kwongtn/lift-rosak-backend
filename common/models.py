@@ -56,6 +56,10 @@ class Media(TimeStampedModel, UUIDModel, MediaMixin):
     content_type = models.CharField(max_length=64, null=True, blank=True, default=None)
     caption = models.TextField(blank=True, default="")
     duration = models.PositiveIntegerField(null=True, blank=True, default=None)
+    # Set when the spotting it documents is deleted (or by an admin): no public path
+    # lists a hidden photo. Hidden, not deleted, so a takedown can still find every
+    # copy; an admin clears it to undo.
+    hidden_at = models.DateTimeField(null=True, blank=True, default=None)
 
     @property
     def discord_suffix(self) -> str:

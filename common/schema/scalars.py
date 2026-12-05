@@ -11,7 +11,7 @@ from strawberry.types import Info
 
 from common import models
 from common import models as common_models
-from common.schema.loaders import FILELESS_MEDIA
+from common.schema.loaders import FILELESS_MEDIA, hidden_media, uploader_hidden_media
 from common.schema.orderings import MediaOrder
 from common.schema.types import (
     FavouriteVehicleData,
@@ -91,10 +91,10 @@ class MediaType(strawberry.relay.Node):
     def get_queryset(cls, queryset, info, **kwargs):
         # `file` is non-null here, but legacy rows hold '' (or NULL), which fails the
         # whole page that contains one. Hide them from `medias` and `media(id)`, like
-        # `mediasGroupByPeriod` does.
+        # `mediasGroupByPeriod` does, and hide the photos of deleted spottings.
         # The pk is the order of a feed asked for no `order`. An `order` replaces it,
         # and `MediaOrder` puts the pk back as its last key.
-        return queryset.exclude(FILELESS_MEDIA).order_by("pk")
+        return queryset.exclude(FILELESS_MEDIA | hidden_media()).order_by("pk")
 
     # `only=` keeps `created` out of the optimizer's deferred columns; a bare field
     # re-fetched it once per photo.
@@ -272,11 +272,14 @@ class UserScalar:
 
     @strawberry_django.field
     async def media_count(self, info: Info) -> int:
-        medias = common_models.Media.objects.filter(uploader_id=self.id)
-        # Photos on anonymous spottings count only for the uploader and admins, like
-        # the spotting counts, so the number does not give away a hidden photo.
+        medias = common_models.Media.objects.filter(uploader_id=self.id).exclude(
+            hidden_media()
+        )
+        # Photos whose uploader is hidden (on anonymous spottings, or linked to
+        # nothing) count only for the uploader and admins, like the spotting counts,
+        # so the number does not give away a hidden photo.
         if not await viewer_is_owner_or_admin(info, self.id):
-            medias = medias.exclude(eventmedia__event__is_anonymous=True)
+            medias = medias.exclude(uploader_hidden_media())
 
         return await medias.acount()
 

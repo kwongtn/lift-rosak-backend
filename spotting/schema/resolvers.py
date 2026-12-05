@@ -34,8 +34,9 @@ async def viewer_can_see_location(info: Info, event: Event) -> bool:
 
 
 async def viewer_can_see_uploader(info: Info, media_id) -> bool:
-    """A photo on an anonymous spotting stays visible, but names its uploader (who is
-    the reporter) only to that user and admins.
+    """A photo on an anonymous spotting, or one linked to nothing (which may come
+    from a deleted anonymous spotting), stays visible, but names its uploader only
+    to that user and admins.
 
     Every GraphQL type that exposes `Media.uploader` must go through this.
     """

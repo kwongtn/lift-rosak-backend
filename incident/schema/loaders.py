@@ -10,9 +10,15 @@ from incident.models import CalendarIncident, CalendarIncidentMedia, SocialMedia
 
 
 async def batch_load_medias_from_calendar_incident(keys):
-    incident_medias = CalendarIncidentMedia.objects.filter(
-        calendar_incident_id__in=keys,
-    ).select_related("media")
+    from common.schema.loaders import hidden_media
+
+    incident_medias = (
+        CalendarIncidentMedia.objects.filter(
+            calendar_incident_id__in=keys,
+        )
+        .exclude(hidden_media("media__"))
+        .select_related("media")
+    )
 
     incident_dict = defaultdict(set)
     async for incident_media in incident_medias:

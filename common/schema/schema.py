@@ -13,7 +13,7 @@ from strawberry_django.relay import DjangoListConnection
 from common.models import Media, User, UserVerificationCode, Vote
 from common.schema.filters import MediaFilter
 from common.schema.inputs import UserInput
-from common.schema.loaders import FILELESS_MEDIA
+from common.schema.loaders import FILELESS_MEDIA, hidden_media
 from common.schema.scalars import (
     MediasGroupByPeriodScalar,
     MediaType,
@@ -101,7 +101,7 @@ class CommonScalars:
                 groupings["day"] = ExtractDay("created")
 
         periods = (
-            Media.objects.exclude(FILELESS_MEDIA)
+            Media.objects.exclude(FILELESS_MEDIA | hidden_media())
             .values(**groupings)
             .annotate(count=Count("id"))
             .order_by(*groupings)

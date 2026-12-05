@@ -1,13 +1,15 @@
 import logging
+import operator
 from collections import defaultdict
+from functools import reduce
 
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from firebase_admin.exceptions import FirebaseError
 from strawberry.dataloader import DataLoader
 
 from common.models import Media
 from rosak.permissions import has_admin_claim
-from spotting.models import Event
+from spotting.models import Event, EventMedia
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +17,43 @@ logger = logging.getLogger(__name__)
 # ones (SQL: NOT (file = '' AND file IS NOT NULL)), so the feed and its counts must
 # exclude both with this.
 FILELESS_MEDIA = Q(file="") | Q(file__isnull=True)
+
+
+def hidden_media(prefix: str = "") -> Q:
+    """Media no public path may list or count: its spotting was deleted, or an admin
+    hid it. `prefix` reaches Media through a relation (`hidden_media("media__")`).
+    """
+    return Q(**{f"{prefix}hidden_at__isnull": False})
+
+
+def linked_media() -> Q:
+    """Media that some row links to: a spotting, an incident, a station, an asset or
+    a report. Built from every relation to Media, so a new link table counts too.
+    """
+    links = {}  # one EXISTS per join table
+    for rel in Media._meta.related_objects:
+        if rel.many_to_many:
+            links[rel.through] = rel.field.m2m_reverse_field_name()
+        else:
+            links[rel.related_model] = rel.field.name
+    return reduce(
+        operator.or_,
+        (
+            Q(Exists(model._base_manager.filter(**{field: OuterRef("pk")})))
+            for model, field in links.items()
+        ),
+    )
+
+
+def uploader_hidden_media() -> Q:
+    """Media whose uploader only that user and admins may see: a photo on an
+    anonymous spotting, or one linked to nothing (orphaned by a past deletion, or a
+    deleted spotting's photo an admin unhid), which could name an anonymous reporter.
+    """
+    on_anonymous_spotting = Exists(
+        EventMedia.objects.filter(media=OuterRef("pk"), event__is_anonymous=True)
+    )
+    return Q(on_anonymous_spotting) | ~linked_media()
 
 
 async def batch_load_spottings_from_user(keys):
@@ -38,7 +77,7 @@ async def batch_load_medias_from_period(keys):
     """
     buckets = {key: [] for key in keys}
     medias = (
-        Media.objects.exclude(FILELESS_MEDIA)
+        Media.objects.exclude(FILELESS_MEDIA | hidden_media())
         .filter(created__year__in={year for year, _, _ in keys})
         .order_by("id")
     )

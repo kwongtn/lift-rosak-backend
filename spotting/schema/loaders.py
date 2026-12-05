@@ -44,40 +44,55 @@ async def batch_load_location_event_from_event(keys):
 
 
 async def batch_load_media_count_from_event(keys):
-    query_dict = {f"{key}_count": Count("medias") for key in keys}
-    query_dict_gt = {f"{key}_count__gt": 0 for key in keys}
-    event_dict = defaultdict()
+    from common.schema.loaders import hidden_media
 
-    async for event in Event.objects.annotate(**query_dict).filter(**query_dict_gt):
-        event_dict[str(event.id)] = getattr(event, f"{event.id}_count", 0)
+    counts = {
+        str(event_id): count
+        async for event_id, count in EventMedia.objects.filter(event_id__in=keys)
+        .exclude(hidden_media("media__"))
+        .values("event_id")
+        .annotate(count=Count("id"))
+        .values_list("event_id", "count")
+    }
 
-    return [event_dict.get(str(key), 0) for key in keys]
+    return [counts.get(str(key), 0) for key in keys]
 
 
 async def batch_load_media_from_event(keys):
+    from common.schema.loaders import hidden_media
+
     event_dict = defaultdict(list)
-    async for event_media in EventMedia.objects.filter(
-        event_id__in=keys
-    ).select_related("media"):
+    async for event_media in (
+        EventMedia.objects.filter(event_id__in=keys)
+        .exclude(hidden_media("media__"))
+        .select_related("media")
+    ):
         event_dict[event_media.event_id].append(event_media.media)
 
     return [event_dict.get(key, []) for key in keys]
 
 
 async def batch_load_anonymous_uploader_from_media(keys):
-    """media id -> uploader id, for media attached to an anonymous event; else None.
+    """media id -> uploader id when strangers may not see the uploader
+    (`uploader_hidden_media`: on an anonymous spotting, or linked to nothing); else
+    None.
 
     One query however many photos a request lists. It only says WHOSE photo it is;
     the viewer check stays in `viewer_can_see_uploader`.
     """
+    from common.models import Media
+    from common.schema.loaders import uploader_hidden_media
+
+    # By string: a key in another form than the row's UUID would miss and show the
+    # uploader.
     rows = {
-        media_id: uploader_id
-        async for media_id, uploader_id in EventMedia.objects.filter(
-            media_id__in=keys, event__is_anonymous=True
-        ).values_list("media_id", "media__uploader_id")
+        str(media_id): uploader_id
+        async for media_id, uploader_id in Media.objects.filter(id__in=keys)
+        .filter(uploader_hidden_media())
+        .values_list("id", "uploader_id")
     }
 
-    return [rows.get(key) for key in keys]
+    return [rows.get(str(key)) for key in keys]
 
 
 SpottingContextLoaders = {

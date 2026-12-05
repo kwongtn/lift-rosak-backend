@@ -91,12 +91,15 @@ class GenericUpload(APIView):
         metadata = {}
         media_status = TemporaryMediaStatus.PENDING
         if upload_type == TemporaryMediaType.SPOTTING_EVENT:
-            spotting_event_id = data["related_id"]
-            metadata["spotting_event_id"] = spotting_event_id
-            event: Event = await Event.objects.aget(id=spotting_event_id)
+            event = await Event.objects.filter(
+                id=parse_int_id(data.get("related_id"))
+            ).afirst()
+            if event is None:
+                return Response(status=status.HTTP_404_NOT_FOUND)
 
             if user.id != event.reporter_id:
                 return Response(status=status.HTTP_403_FORBIDDEN)
+            metadata["spotting_event_id"] = event.id
 
         elif upload_type == TemporaryMediaType.INCIDENT_CALENDAR_INCIDENT:
             from incident.models import CalendarIncident

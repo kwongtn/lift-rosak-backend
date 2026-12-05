@@ -1614,7 +1614,11 @@ class MediaByIdQueryTests(TestCase):
         self.assertEqual((await self._feed_ids())[0], relay_id)
         self.assertNotEqual(relay_id, str(media.id))
 
-        result = await execute_graphql_async(self.QUERY, {"id": relay_id})
+        # As the uploader: a photo linked to nothing names its uploader only to
+        # that user and admins.
+        result = await execute_graphql_async(
+            self.QUERY, {"id": relay_id}, user=self.user
+        )
 
         self.assertIsNone(result.errors)
         self.assertEqual(

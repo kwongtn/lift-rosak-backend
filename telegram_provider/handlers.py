@@ -367,6 +367,8 @@ async def delete(update: Update, context) -> None:
         await TelegramSpottingEventLog.objects.filter(
             telegram_log__payload__message__message_id=source_message.message_id,
             telegram_log__payload__message__chat__id=source_message.chat.id,
+            # SET_NULL once the spotting is deleted.
+            spotting_event__isnull=False,
         )
         .select_related("spotting_event")
         .afirst()

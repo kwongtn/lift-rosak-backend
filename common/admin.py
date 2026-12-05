@@ -34,6 +34,8 @@ class MediaAdmin(admin.ModelAdmin):
         "width_x_height",
         "image_widget",
         "uploader",
+        # Set when its spotting is deleted; clear it to list the photo again.
+        "hidden_at",
     ]
     readonly_fields = [
         "id",
@@ -47,8 +49,10 @@ class MediaAdmin(admin.ModelAdmin):
         "created",
         "width_x_height",
         "uploader",
+        "hidden_at",
     ]
     list_filter = [
+        ("hidden_at", admin.EmptyFieldListFilter),
         "uploader",
     ]
     search_fields = [

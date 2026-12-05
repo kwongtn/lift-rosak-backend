@@ -33,8 +33,22 @@ PUBLISHABLE_STATUSES = (
     TemporaryMediaStatus.OVERRIDE_CLEARED,
 )
 NSFW_CHECK_TIMEOUT_SECONDS = 30
+# The staged file's download and the Discord post (a Telegram video can be 20 MB).
+CONVERT_HTTP_TIMEOUT_SECONDS = 60
 # TemporaryMedia.metadata key: never purge this row (see cleanup_temporary_media_task).
 KEEP_FOR_TAKEDOWN = "keep_for_takedown"
+
+
+def withdraw_upload(temp_media) -> None:
+    """Set an upload of a deleted spotting TO_DELETE, in memory: the caller saves
+    `status` and `metadata`.
+
+    One already on Discord that never became a Media is the only reference to that
+    copy, so it is marked KEEP_FOR_TAKEDOWN and the 30-day purge keeps it.
+    """
+    temp_media.status = TemporaryMediaStatus.TO_DELETE
+    if temp_media.uploaded_discord and "media_id" not in temp_media.metadata:
+        temp_media.metadata[KEEP_FOR_TAKEDOWN] = True
 
 
 def _record_screening(temp_media, status: str, review_reason: str = "") -> bool:
@@ -141,17 +155,28 @@ def _publish(temp_media, *, taken: datetime.datetime | None, **media_fields) -> 
             TemporaryMedia.objects.select_for_update().filter(id=temp_media.id).first()
         )
         if locked is None or locked.status not in PUBLISHABLE_STATUSES:
+            if locked is not None and locked.status == TemporaryMediaStatus.TO_DELETE:
+                # Its spotting was deleted while this run posted it to Discord.
+                withdraw_upload(locked)
+                locked.save(update_fields=["metadata"])
             logger.info(f"Temporary media {temp_media.id} changed, skipping...")
             return
 
         event = incident_id = None
         if temp_media.upload_type == TemporaryMediaType.SPOTTING_EVENT:
-            # shortcut: a gone event still publishes the photo unattached; make it
-            # INVALID_UPLOAD like an incident once spotting deletion handles uploads.
-            event = Event.objects.filter(
-                id=temp_media.metadata["spotting_event_id"]
-            ).first()
-            if event is not None and temp_media.uploader_id != event.reporter_id:
+            # Locked until the link is written: a delete of the spotting waits for
+            # it, or this run finds it gone. No Media row outlives its spotting, and
+            # nothing is copied (Imgur) once it is gone.
+            event = (
+                Event.objects.select_for_update()
+                .filter(id=parse_int_id(temp_media.metadata.get("spotting_event_id")))
+                .first()
+            )
+            if event is None:
+                withdraw_upload(locked)
+                locked.save(update_fields=["status", "metadata"])
+                return
+            if temp_media.uploader_id != event.reporter_id:
                 raise RuntimeError(
                     f"User {temp_media.uploader_id} is not the event reporter for event {event.id}"
                 )
@@ -198,7 +223,7 @@ def _publish(temp_media, *, taken: datetime.datetime | None, **media_fields) -> 
 @celery_app.task(bind=True)
 def convert_temporary_media_to_media_task(self, *, temporary_media_id: str | int):
     from common.models import TemporaryMedia
-    from common.utils import should_upload_media
+    from common.utils import parse_int_id, should_upload_media
 
     if not should_upload_media():
         return
@@ -220,6 +245,24 @@ def convert_temporary_media_to_media_task(self, *, temporary_media_id: str | int
         temp_media.save(update_fields=["status"])
 
         raise RuntimeError(f"Invalid upload type: {temp_media.upload_type}")
+
+    if (
+        temp_media.upload_type == TemporaryMediaType.SPOTTING_EVENT
+        and not Event.objects.filter(
+            id=parse_int_id(temp_media.metadata.get("spotting_event_id"))
+        ).exists()
+    ):
+        # Before the download and any copy outside: a deleted spotting gets nothing.
+        with transaction.atomic():
+            locked = (
+                TemporaryMedia.objects.select_for_update()
+                .filter(id=temp_media.id)
+                .first()
+            )
+            if locked is not None:
+                withdraw_upload(locked)
+                locked.save(update_fields=["status", "metadata"])
+        return
 
     mime_type = temp_media.metadata.get("mime_type") or ""
     is_video = mime_type.startswith("video/")
@@ -250,11 +293,16 @@ def convert_temporary_media_to_media_task(self, *, temporary_media_id: str | int
                 else:
                     logger.info(f"No exif data for {temp_media.file.name}")
 
-            image_response = requests.get(url=temp_media.file.url)
+            image_response = requests.get(
+                url=temp_media.file.url, timeout=CONVERT_HTTP_TIMEOUT_SECONDS
+            )
 
             # Do not reupload if already uploaded to discord
             if not temp_media.uploaded_discord:
-                webhook = DiscordWebhook(url=settings.DISCORD_MEDIA_WEBHOOK_URL)
+                webhook = DiscordWebhook(
+                    url=settings.DISCORD_MEDIA_WEBHOOK_URL,
+                    timeout=CONVERT_HTTP_TIMEOUT_SECONDS,
+                )
                 # Defence in depth: the upload view and the Telegram handler already
                 # strip GPS, but staged files predating them still hold it.
                 webhook.add_file(
