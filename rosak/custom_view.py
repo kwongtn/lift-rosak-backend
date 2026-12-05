@@ -4,6 +4,7 @@ import os
 import urllib
 
 import requests
+from django.conf import settings
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import redirect
 
@@ -12,6 +13,10 @@ known_project_ids = ["6596136"]
 
 
 def sentry(request: HttpRequest):
+    # A local backend must not put a developer's events into the real Sentry project.
+    if settings.DEBUG:
+        return HttpResponse({})
+
     try:
         envelope = request.body.decode("utf-8", "ignore")
 

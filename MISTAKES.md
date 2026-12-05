@@ -10,6 +10,13 @@
 
 ## Traps
 
+### [2026-12-06] sentry: a local backend forwarded browser events to the real project
+
+**Problem**: `/sentry/` forwarded every envelope it was given. A production web build made with `BACKEND_URL=localhost` tunnels there, so local test events reached the Sentry project although the backend's own SDK is off under `DEBUG`.
+**Root Cause**: The tunnel view had no `DEBUG` check.
+**Fix**: Under `DEBUG` it answers 200 and forwards nothing (`rosak/custom_view.py`; `rosak/tests/test_sentry_tunnel.py`).
+**Prevention**: A proxy to an outside service needs the same local off switch as the SDK it stands in for.
+
 ### [2026-12-05] common: an animated upload was screened on one frame
 
 **Problem**: The NSFW classifier scores a single image, but an animated GIF, APNG or WebP was cleared on that score and published whole. A web video, which carries no MIME type, was sent to the classifier as an image too.
