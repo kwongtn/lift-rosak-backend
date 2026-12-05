@@ -54,4 +54,4 @@ Total commits: 187 non-merge to Oct 20 (Aug 72, Sep 100, Oct 1–20 15; `git log
 - 2026-10-20: `Vehicle.lastSpottedAt` tiebreaker. ([20](10/20.md))
 - 2026-10-22: web push subscriptions and MAJOR-incident alerts; incident window, line and station filters; `Asset.status`; typical-week status profile. ([22](10/22.md))
 - 2026-10-24: daily digest at 03:01 over the 27-hour service day, by submission time; backend timings anchored to Kuala Lumpur time. ([24](10/24.md))
-- 2026-12-05: Telegram webhook secret token; safer `/verify`; `/unlink`; uploads never published unscreened; `Asset.officialid` nullable; atomic line status write; spotting deletion hides its photos; line-chat photos only as a reply; review fixes; station fault tracking data model (phase 1a, flag off). ([05](12/05.md))
+- 2026-12-05: Telegram webhook secret token; safer `/verify`; `/unlink`; uploads never published unscreened; `Asset.officialid` nullable; atomic line status write; spotting deletion hides its photos; line-chat photos only as a reply; review fixes; station fault tracking data model, rules, services, sweep and moderator admin (phase 1a, flag off). ([05](12/05.md))

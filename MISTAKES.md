@@ -10,6 +10,13 @@
 
 ## Traps
 
+### [2026-12-05] common: a Django admin action without `permissions` runs for view-only staff
+
+**Problem**: "Unlink Telegram account" on the `UserAdmin` list declared no permission, so any staff user who could open the list could unlink any rider's Telegram account. Never released.
+**Root Cause**: Django offers an action with no `permissions` to everyone who can see the changelist, view permission included.
+**Fix**: `@admin.action(permissions=["change"])`. Test: `common/test_verification_code.py` (`test_action_is_only_offered_with_the_change_permission_on_users`). (uncommitted)
+**Prevention**: Give every admin action that writes an explicit `permissions=`, and test `get_actions` with a view-only staff user.
+
 ### [2026-12-05] operation: `Asset.officialid` was unique across the whole network
 
 **Problem**: Two stations could not list units with the same operator tag ("L1", "E2"), although tags are only meaningful within a station: the second save failed on `operation_asset_unique_officialid`. Two blank IDs entered as `""` (rather than NULL) clashed too.
