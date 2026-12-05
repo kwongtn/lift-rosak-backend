@@ -15,7 +15,7 @@ from pathlib import Path
 
 from corsheaders.defaults import default_headers
 
-from rosak.sentry import event_scrubber, filter_transactions
+from rosak.sentry import before_send, before_send_transaction, event_scrubber
 from rosak.util import strtobool
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -180,8 +180,10 @@ if DEBUG is not True:
         # of transactions for performance monitoring.
         # We recommend adjusting this value in production.
         traces_sample_rate=float(os.environ.get("SENTRY_TRACES_SAMPLING_RATE", "1.0")),
+        # Both remove Telegram bot tokens; the transaction one drops health checks.
         # Refer: https://docs.sentry.io/platforms/python/guides/django/configuration/filtering/#using-platformidentifier-namebefore-send-transaction-
-        before_send_transaction=filter_transactions,
+        before_send=before_send,
+        before_send_transaction=before_send_transaction,
         # If you wish to associate users to errors (assuming you are using
         # django.contrib.auth) you may enable sending PII data.
         send_default_pii=True,

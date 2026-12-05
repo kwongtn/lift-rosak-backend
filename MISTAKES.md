@@ -37,6 +37,18 @@
 **Fix**: `SET_NULL` plus a random `unlinked_key` per account and station, set by a `pre_delete` receiver (`reporting/signals.py`, `faults.unlink_account`, migration `reporting/0006`); `board.load_entries` reads the key as the rider. The delete locks the account and then its units, because `load_entries` reads reports and votes in two queries and a write reading across the delete's commit would count one person twice. Check constraints refuse a rider's row left with neither. Tests: `reporting/test_unlink_account.py`.
 **Prevention**: Wherever rows are compared by rider or called automatic, read `user_id or unlinked_key` (`reporter_id or unlinked_key`), never the foreign key alone. Delete no account until the app and every Celery worker run this code, and roll nothing back past `0006` once one has been deleted: older code cannot read its rows (reversing the migration is refused then).
 
+### [2026-12-06] sentry, celery: the Telegram bot token left with errors, traces and worker logs
+
+**Problem**:
+- Sentry events carried the bot token in the frame locals of errors, in breadcrumb URLs and in transaction spans.
+- The Celery worker, which logs at INFO, wrote it to its log with each Bot API request.
+
+**Root Cause**: A Bot API URL holds the token (`.../bot<token>/<method>`), and so do python-telegram-bot's reprs. The scrubber in `rosak/sentry.py` matches key names only. The `httpx` logger was muted in `telegram_provider/handlers.py`, which only the web process imports.
+**Fix**:
+- `before_send` and `before_send_transaction` in `rosak/sentry.py` replace every token-shaped string in the whole event. Test: `rosak/tests/test_sentry_redaction.py`.
+- `telegram_provider/apps.py` mutes `httpx` when it is imported. Test: `telegram_provider/test_httpx_log_level.py`.
+**Prevention**: A secret that travels in a URL or a repr is matched by its value, not by a key name. Put a logging setting where every process runs it. Sentry logs and metrics do not pass through `before_send`: give them the same redaction before turning them on.
+
 ### [2026-12-06] sentry: a local backend forwarded browser events to the real project
 
 **Problem**: `/sentry/` forwarded every envelope it was given. A production web build made with `BACKEND_URL=localhost` tunnels there, so local test events reached the Sentry project although the backend's own SDK is off under `DEBUG`.

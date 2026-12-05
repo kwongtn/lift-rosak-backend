@@ -21,6 +21,10 @@ WEBHOOK_SECRET_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,256}")
 # Seconds to wait before each retry of set_webhook at start (three attempts in all).
 WEBHOOK_RETRY_DELAYS = (1, 2)
 
+# httpx logs each request URL at INFO, and a Bot API URL holds the bot token. Muted
+# here because every process (web, Celery worker, beat) imports this module.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
 # Help function prioritizes help_prompt. If that does not exist, the key will be used.
 # Help description prioritizes help_text. If that does not exist, description will be used.
 handlers_dict = {
