@@ -1,0 +1,53 @@
+{% extends "admin/base_site.html" %}
+{% load admin_urls static %}
+
+{% block extrahead %}{{ block.super }}{{ media }}<script src="{% static 'admin/js/cancel.js' %}" async></script>{% endblock %}
+
+{% block bodyclass %}{{ block.super }} app-{{ opts.app_label }} model-{{ opts.model_name }} delete-confirmation{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+<a href="{% url 'admin:index' %}">Home</a>
+&rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+&rsaquo; <a href="{% url opts|admin_urlname:'changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+&rsaquo; {{ title }}
+</div>
+{% endblock %}
+
+{% block content %}
+<p>Dismiss these open issues? Riders will see them as dismissed. If a newer "broken" arrives before you confirm, the issue is left open and you are told.</p>
+{% if skipped %}<p>{{ skipped }} selected issue{{ skipped|pluralize }} not open: left out.</p>{% endif %}
+<table>
+<thead><tr><th>Issue</th><th>Unit</th><th>State</th><th>Riders</th><th>Opened</th><th>Last "broken" (as shown)</th></tr></thead>
+<tbody>
+{% for issue, seen in issues %}
+<tr>
+<td><a href="{% url opts|admin_urlname:'change' issue.pk %}">{{ issue.pk }}</a></td>
+<td>{{ issue.asset.short_description|default:issue.asset_id }}</td>
+<td>{{ issue.get_state_display }}</td>
+<td>{{ issue.rider_count }}</td>
+<td>{{ issue.opened_at }}</td>
+<td>{{ issue.last_broken_at }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<form method="post">{% csrf_token %}
+<fieldset class="module aligned">
+<h2>Reason</h2>
+{% for value, label in reasons %}
+<div class="form-row"><label><input type="radio" name="reason" value="{{ value }}" required> {{ label }}</label></div>
+{% endfor %}
+</fieldset>
+<div>
+{% for pk in selected %}<input type="hidden" name="{{ action_checkbox_name }}" value="{{ pk }}">
+{% endfor %}
+{% for issue, seen in issues %}<input type="hidden" name="seen_{{ issue.pk }}" value="{{ seen }}">
+{% endfor %}
+<input type="hidden" name="action" value="{{ action }}">
+<input type="hidden" name="post" value="yes">
+<input type="submit" value="Dismiss">
+<a href="#" class="button cancel-link">No, take me back</a>
+</div>
+</form>
+{% endblock %}

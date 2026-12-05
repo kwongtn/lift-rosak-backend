@@ -73,6 +73,13 @@ class Issue(TimeStampedModel, UUIDModel):
                 fields=["asset", "-opened_at"], name="reporting_issue_asset_opened"
             ),
         ]
+        # The Django admin actions (reporting/admin.py, operation/admin.py), so a
+        # moderator can be a staff user with only these and the view permissions.
+        permissions = [
+            ("moderate_issue", "Can dismiss issues and mark issues or claims seen"),
+            ("moderate_unit", "Can verify and merge units"),
+            ("block_account", "Can retract all of an account's entries and block it"),
+        ]
 
 
 class Report(TimeStampedModel, UUIDModel, SoftDeletableModel):

@@ -134,7 +134,15 @@ class UserAdmin(admin.ModelAdmin):
         # Set and cleared by the "retract all and block" action, never typed.
         "is_blocked",
     ]
-    actions = ["unlink_telegram"]
+    actions = ["unlink_telegram", "unblock"]
+
+    @admin.action(
+        description="Unblock (entries retracted by “retract all” stay retracted)",
+        permissions=["change"],
+    )
+    def unblock(self, request, queryset) -> None:
+        count = queryset.filter(is_blocked=True).update(is_blocked=False)
+        self.message_user(request, f"Unblocked {count} user(s).")
 
     @admin.action(description="Unlink Telegram account")
     def unlink_telegram(self, request, queryset) -> None:

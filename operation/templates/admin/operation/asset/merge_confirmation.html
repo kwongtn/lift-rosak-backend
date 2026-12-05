@@ -1,0 +1,42 @@
+{% extends "admin/base_site.html" %}
+{% load admin_urls static %}
+
+{% block extrahead %}{{ block.super }}{{ media }}<script src="{% static 'admin/js/cancel.js' %}" async></script>{% endblock %}
+
+{% block bodyclass %}{{ block.super }} app-{{ opts.app_label }} model-{{ opts.model_name }} delete-confirmation{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+<a href="{% url 'admin:index' %}">Home</a>
+&rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+&rsaquo; <a href="{% url opts|admin_urlname:'changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+&rsaquo; {{ title }}
+</div>
+{% endblock %}
+
+{% block content %}
+<p>Merge these units into the one you choose? Their issues, reports and photos move to it, two open issues become one, and the merged units are deleted. This cannot be undone. Only unverified units without a team mark merge.</p>
+<ul>
+{% for unit in sources %}
+<li><a href="{% url opts|admin_urlname:'change' unit.pk %}">{{ unit.short_description|default:unit.pk }}</a> ({{ unit.get_source_display }}{% if not unit.is_verified %}, unverified{% endif %}{% if unit.is_hidden %}, hidden{% endif %})</li>
+{% endfor %}
+</ul>
+<form method="post">{% csrf_token %}
+<fieldset class="module aligned">
+<h2>Into</h2>
+{% for unit in targets %}
+<div class="form-row"><label><input type="radio" name="target" value="{{ unit.pk }}" required> {{ unit.short_description|default:unit.pk }} ({{ unit.get_source_display }}{% if unit.is_verified %}, verified{% endif %}{% if unit.is_hidden %}, hidden{% endif %})</label></div>
+{% empty %}
+<p>No other unit of this station and class.</p>
+{% endfor %}
+</fieldset>
+<div>
+{% for pk in selected %}<input type="hidden" name="{{ action_checkbox_name }}" value="{{ pk }}">
+{% endfor %}
+<input type="hidden" name="action" value="{{ action }}">
+<input type="hidden" name="post" value="yes">
+{% if targets %}<input type="submit" value="Merge">{% endif %}
+<a href="#" class="button cancel-link">No, take me back</a>
+</div>
+</form>
+{% endblock %}

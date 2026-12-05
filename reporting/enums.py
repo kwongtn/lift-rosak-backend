@@ -63,3 +63,32 @@ class ResolutionKind(models.TextChoices):
     DUPLICATE = "DUPLICATE"
     # no "broken" left after an undo or a removal
     WITHDRAWN = "WITHDRAWN"
+
+
+class AssetReportOutcome(models.TextChoices):
+    """What a write did (`AssetReportResult.outcome`); not a column."""
+
+    RECORDED = "RECORDED"
+    # a new account's "works" on another rider's report: shown, changes nothing
+    RECORDED_NOT_COUNTED = "RECORDED_NOT_COUNTED"
+    # a repeat: nothing written
+    ALREADY_SENT = "ALREADY_SENT"
+    # "works" on a team-marked unit with nothing open
+    SENT_TO_MODERATORS = "SENT_TO_MODERATORS"
+
+
+class AssetReportError(models.TextChoices):
+    """Why a write wrote nothing (`AssetReportResult.error`); not a column.
+    NOTE_REJECTED is the only note error before notes arrive (1b)."""
+
+    SIMILAR_UNIT = "SIMILAR_UNIT"
+    PROBLEM_REQUIRED = "PROBLEM_REQUIRED"
+    NOTE_REJECTED = "NOTE_REJECTED"
+    LIMIT_REACHED = "LIMIT_REACHED"
+    ACCOUNT_TOO_NEW = "ACCOUNT_TOO_NEW"  # 1b, flags
+    UNDO_EXPIRED = "UNDO_EXPIRED"
+    UNDO_REFUSED = "UNDO_REFUSED"
+    UNIT_GONE = "UNIT_GONE"
+    DISABLED = "DISABLED"
+    BLOCKED = "BLOCKED"
+    CHANGED = "CHANGED"

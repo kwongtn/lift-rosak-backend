@@ -1,10 +1,14 @@
+from datetime import timedelta
 from typing import Any
 
 from advanced_filters.admin import AdminAdvancedFiltersMixin
 from django import forms
+from django.contrib import messages
+from django.contrib.admin import SimpleListFilter, helpers
 from django.contrib.gis import admin
-from django.db.models import Field
+from django.db.models import Field, Q, QuerySet
 from django.http import HttpRequest
+from django.template.response import TemplateResponse
 from django.utils import timezone
 from ordered_model.admin import OrderedInlineModelAdminMixin
 
@@ -28,6 +32,36 @@ from operation.unit_names import unit_name_for
 NAME_DETAILS = frozenset(
     {"station", "asset_type", "line", "levels", "floor_labels", "platforms", "entrance"}
 )
+# "To review" (build notes 4.5): a team mark older than this needs a look.
+TEAM_MARK_REVIEW_DAYS = 14
+
+
+class AssetToReviewFilter(SimpleListFilter):
+    title = "to review"
+    parameter_name = "to_review"
+
+    def lookups(self, request: HttpRequest, model_admin: Any) -> list[tuple[str, str]]:
+        return [
+            ("unverified", "Unverified units"),
+            (
+                "team_mark",
+                f"Team marks older than {TEAM_MARK_REVIEW_DAYS} days, undated or "
+                "past their expected date",
+            ),
+        ]
+
+    def queryset(self, request: HttpRequest, queryset: QuerySet[Any]) -> QuerySet[Any]:
+        if self.value() == "unverified":
+            return queryset.filter(is_verified=False)
+        if self.value() == "team_mark":
+            now = timezone.now()
+            old = now - timedelta(days=TEAM_MARK_REVIEW_DAYS)
+            return queryset.filter(status=AssetStatus.UNDER_MAINTENANCE).filter(
+                Q(status_changed_at__lt=old)
+                | Q(status_changed_at=None)
+                | Q(status_expected_back_on__lt=now.date())
+            )
+        return queryset
 
 
 class AssetAdminForm(forms.ModelForm):
@@ -91,6 +125,9 @@ class AssetMediaTabluarInline(admin.TabularInline):
 class AssetAdmin(admin.ModelAdmin):
     form = AssetAdminForm
     inlines = [AssetMediaTabluarInline]
+    # Moderation actions: they call reporting's services (function-local imports,
+    # admin only) and need `reporting.moderate_unit`, not the change permission.
+    actions = ["verify_units", "merge_units"]
     list_display = [
         "__str__",
         "station",
@@ -103,6 +140,7 @@ class AssetAdmin(admin.ModelAdmin):
         "is_hidden",
     ]
     list_filter = [
+        AssetToReviewFilter,
         "asset_type",
         "status",
         "source",
@@ -168,6 +206,90 @@ class AssetAdmin(admin.ModelAdmin):
                 help_text=db_field.help_text,
             )
         return super().formfield_for_dbfield(db_field, request, **kwargs)
+
+    def has_moderate_unit_permission(self, request: HttpRequest) -> bool:
+        return request.user.has_perm("reporting.moderate_unit")
+
+    @admin.action(
+        description="Verify (a moderator checked the unit)",
+        permissions=["moderate_unit"],
+    )
+    def verify_units(self, request: HttpRequest, queryset: QuerySet[Any]) -> None:
+        from reporting.services import faults  # operation -> reporting, admin only
+
+        verified = 0
+        for pk in queryset.values_list("pk", flat=True):
+            if faults.verify_unit(pk).error is None:
+                verified += 1
+        noun = "unit" if verified == 1 else "units"
+        self.message_user(request, f"Verified {verified} {noun}.")
+
+    @admin.action(description="Merge into another unit…", permissions=["moderate_unit"])
+    def merge_units(
+        self, request: HttpRequest, queryset: QuerySet[Any]
+    ) -> TemplateResponse | None:
+        """The selected unverified units into one unit of the same station and
+        class, chosen on the confirmation page. Not undoable."""
+        from reporting.services import faults  # operation -> reporting, admin only
+
+        sources = list(queryset.order_by("pk"))
+        places = {(u.station_id, u.asset_type) for u in sources}
+        if len(places) != 1:
+            self.message_user(
+                request, "Select units of one station and class.", messages.ERROR
+            )
+            return None
+        station_id, kind = places.pop()
+        targets = (
+            Asset.objects.filter(station_id=station_id, asset_type=kind)
+            .exclude(pk__in=[u.pk for u in sources])
+            .order_by("pk")
+        )
+        chosen = request.POST.get("target")
+        if not (request.POST.get("post") and chosen):
+            context = {
+                **self.admin_site.each_context(request),
+                "title": "Merge units",
+                "opts": self.model._meta,
+                "action": "merge_units",
+                "action_checkbox_name": helpers.ACTION_CHECKBOX_NAME,
+                "selected": [str(u.pk) for u in sources],
+                "sources": sources,
+                "targets": targets,
+                "media": self.media,
+            }
+            return TemplateResponse(
+                request, "admin/operation/asset/merge_confirmation.html", context
+            )
+        target = targets.filter(pk=chosen).first() if chosen.isdigit() else None
+        if target is None:
+            self.message_user(
+                request,
+                "That unit is no longer a choice: nothing merged.",
+                messages.ERROR,
+            )
+            return None
+        merged = 0
+        for source in sources:
+            try:
+                result = faults.merge_units(source.pk, target.pk)
+            except faults.FaultInputError as exc:
+                self.message_user(
+                    request, f"Unit {source.pk} not merged: {exc}", messages.ERROR
+                )
+                continue
+            if result.error is not None:
+                self.message_user(
+                    request, f"Unit {source.pk} is gone: not merged.", messages.ERROR
+                )
+                continue
+            merged += 1
+            self.log_change(request, target, f"Merged unit {source.pk} into this one.")
+        if merged:
+            noun = "unit" if merged == 1 else "units"
+            name = target.short_description or f"unit {target.pk}"
+            self.message_user(request, f"Merged {merged} {noun} into {name}.")
+        return None
 
 
 class StationStackedInline(admin.StackedInline):

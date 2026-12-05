@@ -31,6 +31,14 @@ beat_schedule = {
     },
 }
 
+if "reporting" in settings.INSTALLED_APPS:
+    # Station equipment: the 72-hour close; expires before the next run.
+    beat_schedule["sweep_asset_issues"] = {
+        "task": "reporting.tasks.sweep_asset_issues",
+        "schedule": crontab(minute="7"),
+        "options": {"expires": 3000},
+    }
+
 if "telegram_provider" in settings.INSTALLED_APPS:
     beat_schedule["cleanup_telegram_logs"] = {
         "task": "telegram_provider.tasks.cleanup_telegram_logs",

@@ -1,0 +1,43 @@
+{% extends "admin/base_site.html" %}
+{% load admin_urls static %}
+
+{% block extrahead %}{{ block.super }}{{ media }}<script src="{% static 'admin/js/cancel.js' %}" async></script>{% endblock %}
+
+{% block bodyclass %}{{ block.super }} app-{{ opts.app_label }} model-{{ opts.model_name }} delete-confirmation{% endblock %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+<a href="{% url 'admin:index' %}">Home</a>
+&rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+&rsaquo; <a href="{% url opts|admin_urlname:'changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+&rsaquo; {{ title }}
+</div>
+{% endblock %}
+
+{% block content %}
+<p>Retract every report and vote of these accounts and block them? This cannot be undone (an account can be unblocked later, but its entries stay retracted). Issues that still have another rider's "broken" stay open. If anything below changes before you confirm, nothing is done for that account and you are told.</p>
+{% for account in accounts %}
+<h2>Account {{ account.user.pk }}{% if account.user.nickname %} ({{ account.user.nickname }}){% endif %}</h2>
+<ul>
+<li>{{ account.reports }} report{{ account.reports|pluralize }} and {{ account.votes }} vote{{ account.votes|pluralize }} retracted</li>
+<li>Issues that will reopen:
+{% for issue in account.reopened %}{% if not forloop.first %}, {% endif %}{{ issue.asset.short_description|default:issue.asset_id }} ({{ issue.pk }}){% empty %}none{% endfor %}</li>
+<li>Issues withdrawn (no "broken" left):
+{% for issue in account.withdrawn %}{% if not forloop.first %}, {% endif %}{{ issue.asset.short_description|default:issue.asset_id }} ({{ issue.pk }}){% empty %}none{% endfor %}</li>
+<li>Issues combined into an older one:
+{% for issue, into in account.combined %}{% if not forloop.first %}, {% endif %}{{ issue.pk }} into {{ into.pk }} ({{ into.asset.short_description|default:into.asset_id }}){% empty %}none{% endfor %}</li>
+</ul>
+{% endfor %}
+<form method="post">{% csrf_token %}
+<div>
+{% for pk in selected %}<input type="hidden" name="{{ action_checkbox_name }}" value="{{ pk }}">
+{% endfor %}
+{% for account in accounts %}<input type="hidden" name="preview_{{ account.user.pk }}" value="{{ account.preview }}">
+{% endfor %}
+<input type="hidden" name="action" value="{{ action }}">
+<input type="hidden" name="post" value="yes">
+<input type="submit" value="Retract all and block">
+<a href="#" class="button cancel-link">No, take me back</a>
+</div>
+</form>
+{% endblock %}

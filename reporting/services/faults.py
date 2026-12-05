@@ -1,0 +1,1452 @@
+"""Writes for station equipment faults (build notes 5.1, 5.2, 5.4 and 5.5).
+
+Every change to `Issue`, `Report`, `Vote`, `Resolution` and a unit's listing goes
+through here. Each public write is one sync function: one `transaction.atomic`, the
+advisory locks first (user, then asset; station and class when adding a unit), then
+the rules of `lifecycle.py`, the `Issue` projection, its `Resolution`, the unit's
+`is_hidden` and, on commit, the moderator alerts. Call it through one
+`sync_to_async`: a transaction and its locks cannot span awaits.
+
+Expected outcomes come back in a `FaultResult` and are never raised. Malformed input
+raises `FaultInputError` (the GraphQL layer turns it into its usual error); a rider
+calling a moderator write raises `PermissionError`. Times are naive Kuala Lumpur, as
+the database stores them (`USE_TZ = False`); `now` defaults to the current time.
+
+The log is append-only: rows are added or retracted (`is_removed`), never rewritten,
+except that combining and merging move reports to another issue or unit. Hold rows
+(`HOLD`) and automatic closes (`AUTO_RESOLVE`) are `source=SYSTEM` reports with no
+reporter; Django admin rows have no reporter, `from_moderator` and `source=ADMIN`.
+"""
+
+import re
+import uuid
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from functools import wraps
+from typing import ParamSpec, TypeVar
+from zoneinfo import ZoneInfo
+
+from cachalot.api import cachalot_disabled
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError, connection, transaction
+from django.db.models import Min, Q
+from django.utils import timezone
+
+from operation.asset_classes import REGISTRY
+from operation.enums import AssetSource, AssetStatus, AssetType, StationLevel
+from operation.models import Asset, AssetMedia, Station, StationLine
+from operation.unit_names import unit_name_for
+from reporting.enums import (
+    OPEN_ISSUE_STATES,
+    AssetReportError,
+    AssetReportOutcome,
+    DismissReason,
+    IssueSeverity,
+    IssueState,
+    ReportSource,
+    ReportType,
+    ResolutionKind,
+)
+from reporting.models import Issue, Report, ReportResolution, Resolution, Vote
+from reporting.services import alerts, lifecycle
+from reporting.services.alerts import AlertTrigger
+from reporting.services.board import load_entries, report_entry_id, vote_entry_id
+from reporting.services.lifecycle import Entry, EntryKind, Evaluation
+
+ERR = AssetReportError
+OUT = AssetReportOutcome
+
+# Two-integer advisory lock classes, `pg_advisory_xact_lock(class, id)`: the
+# single-key space belongs to incident/services/feed_links.py and does not overlap.
+LOCK_USER = 0x4641_0001
+LOCK_ASSET = 0x4641_0002
+# plus the class's position in sorted(REGISTRY)
+LOCK_STATION_CLASS = 0x4641_0100
+_INT4 = 0x7FFF_FFFF
+
+DAY = timedelta(days=1)
+REPEAT = timedelta(hours=lifecycle.REPEAT_HOURS)
+TEXT_MAX_LENGTH = 120  # Report.label_seen and location_hint
+# list caps for a new unit (GraphQL caps them too)
+MAX_LEVELS = len(StationLevel)
+MAX_FLOOR_LABELS = 6
+MAX_PLATFORMS = 8
+_KL = ZoneInfo(settings.TIME_ZONE)
+_ENTRY_ID = re.compile(r"^(r):([0-9a-fA-F-]{32,36})$|^(v):([0-9]{1,18})$")
+
+
+class FaultInputError(ValueError):
+    """Malformed input: shown as the GraphQL layer's usual error, or in admin."""
+
+
+@dataclass(frozen=True)
+class Writer:
+    """Who writes. A signed-in user is a rider or a moderator: the service reads the
+    `ASSET_MODERATOR` clearance itself. `Writer.admin()` is Django admin, whose
+    permission checks happened in admin; nothing else may write without a user."""
+
+    user_id: int | None
+    source: ReportSource
+
+    @classmethod
+    def user(cls, user_id: int, source: ReportSource = ReportSource.WEB) -> "Writer":
+        if source not in (ReportSource.WEB, ReportSource.TELEGRAM):
+            raise FaultInputError("A user writes from the web or Telegram.")
+        return cls(user_id, source)
+
+    @classmethod
+    def admin(cls) -> "Writer":
+        return cls(None, ReportSource.ADMIN)
+
+
+@dataclass(frozen=True)
+class NewUnit:
+    """A unit a rider describes (`NewUnitInput`). Empty or None means not known."""
+
+    station_id: int
+    kind: str  # an AssetType value
+    levels: Sequence[str] = ()
+    floor_labels: Sequence[str] = ()
+    location_hint: str = ""  # moderators only
+    line_id: int | None = None
+    platforms: Sequence[str] = ()
+    entrance: str = ""
+    going_up: bool | None = None
+    inside_gates: bool | None = None
+    is_different_unit: bool = False
+
+
+@dataclass(frozen=True)
+class FaultResult:
+    """`AssetReportResult`: `outcome` when it worked, else `error`. `entry_id` is
+    `"r:<uuid>"` (a report) or `"v:<id>"` (a vote), None when nothing was written.
+    `issue_id` names the issue even when it is dismissed: the API answers
+    `issue: null` for those."""
+
+    outcome: AssetReportOutcome | None = None
+    error: AssetReportError | None = None
+    issue_id: uuid.UUID | None = None
+    entry_id: str | None = None
+    asset_id: int | None = None
+    joined_existing: bool = False
+    similar_asset_ids: tuple[int, ...] = ()
+
+
+@dataclass
+class RetractAllResult:
+    """What "retract all and block" did (or, with `dry_run`, would do)."""
+
+    reports: int = 0
+    votes: int = 0
+    # closed issues that are open again
+    reopened: list[uuid.UUID] = field(default_factory=list)
+    # issues with no "broken" left
+    withdrawn: list[uuid.UUID] = field(default_factory=list)
+    # (emptied issue, the issue it was combined into)
+    combined: list[tuple[uuid.UUID, uuid.UUID]] = field(default_factory=list)
+
+
+@dataclass
+class _Who:
+    user_id: int | None
+    source: str
+    moderator: bool
+    first_seen: datetime | None
+    flag_on: bool
+
+    @property
+    def rider(self) -> bool:
+        return not self.moderator
+
+
+def _changed(**kw: object) -> FaultResult:
+    return FaultResult(error=ERR.CHANGED, **kw)  # type: ignore[arg-type]
+
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def _fresh_reads(func: Callable[P, R]) -> Callable[P, R]:
+    """Run a write with cachalot off. Cachalot clears its shared cache only after a
+    commit, so a writer that has just taken a lock could otherwise read rows from
+    before the previous holder's commit. (`cachalot_disabled` restores its switch
+    only on a normal exit, so exceptions leave the block first.)"""
+
+    @wraps(func)
+    def inner(*args: P.args, **kwargs: P.kwargs) -> R:
+        failure: BaseException | None = None
+        with cachalot_disabled():
+            try:
+                return func(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 - re-raised below
+                failure = exc
+        raise failure
+
+    return inner
+
+
+# -- small helpers -----------------------------------------------------------------
+
+
+def _now(now: datetime | None) -> datetime:
+    return timezone.now() if now is None else _naive_kl(now)
+
+
+def _naive_kl(value: datetime) -> datetime:
+    """Naive Kuala Lumpur time, the frame the database reads back."""
+    return timezone.make_naive(value, _KL) if timezone.is_aware(value) else value
+
+
+def _ms(value: datetime) -> datetime:
+    """Browsers send milliseconds: compare at that precision."""
+    return value.replace(microsecond=value.microsecond // 1000 * 1000)
+
+
+def _lock(kind: int, key: int) -> None:
+    """A transaction-scoped advisory lock. IDs are bigint: folded into int4, a
+    collision only makes two unrelated writes wait for each other."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s::int4, %s::int4)", [kind, key & _INT4]
+        )
+
+
+def _lock_station_class(station_id: int, kind: str) -> None:
+    _lock(LOCK_STATION_CLASS + sorted(REGISTRY).index(kind), station_id)
+
+
+def _text(value: str, name: str) -> str:
+    value = (value or "").strip()
+    if len(value) > TEXT_MAX_LENGTH:
+        raise FaultInputError(f"{name} is longer than {TEXT_MAX_LENGTH} characters.")
+    return value
+
+
+def _on_commit(
+    trigger: AlertTrigger,
+    asset_id: int,
+    issue_id: uuid.UUID | None = None,
+    entry_id: str | None = None,
+) -> None:
+    # Looked up when it runs, so tests can replace it; robust: a failure is logged
+    # and never undoes the committed write.
+    def send() -> None:
+        alerts.queue_alert(
+            trigger, asset_id=asset_id, issue_id=issue_id, entry_id=entry_id
+        )
+
+    transaction.on_commit(send, robust=True)
+
+
+def assets_enabled() -> bool:
+    """The `ASSET_FAULTS` flag. A missing row means off."""
+    from common.enums import FeatureFlagType  # no module-level reporting -> common
+    from common.models import FeatureFlag
+
+    return FeatureFlag.objects.filter(
+        name=FeatureFlagType.ASSET_FAULTS, enabled=True
+    ).exists()
+
+
+def is_moderator(user_id: int) -> bool:
+    """Whether the user holds the `ASSET_MODERATOR` clearance."""
+    from common.enums import ClearanceType
+    from common.models import UserClearance
+
+    return UserClearance.objects.filter(
+        user_id=user_id, clearance__name=ClearanceType.ASSET_MODERATOR
+    ).exists()
+
+
+def parse_entry_id(entry_id: str) -> tuple[str, str]:
+    """("r", report UUID) or ("v", vote ID); FaultInputError otherwise."""
+    match = _ENTRY_ID.match(entry_id or "")
+    if match is None:
+        raise FaultInputError("Unknown entry.")
+    kind, pk = (match.group(1), match.group(2)) if match.group(1) else match.group(3, 4)
+    if kind == "r":
+        try:
+            uuid.UUID(pk)
+        except ValueError:
+            raise FaultInputError("Unknown entry.") from None
+    return kind, pk
+
+
+# -- who writes ----------------------------------------------------------------------
+
+
+def _start(writer: Writer) -> "_Who | FaultResult":
+    """Steps 1 and 2 of a write: lock the user, then check the block and the flag.
+    The flag stops riders only; a blocked account stops whoever it is."""
+    flag_on = assets_enabled()
+    if writer.user_id is None:
+        if writer.source != ReportSource.ADMIN:
+            raise FaultInputError("Only Django admin writes without a user.")
+        return _Who(None, ReportSource.ADMIN, True, None, flag_on)
+    from common.models import User
+
+    _lock(LOCK_USER, writer.user_id)
+    user = (
+        User.objects.filter(pk=writer.user_id).values("created", "is_blocked").first()
+    )
+    if user is None:
+        raise FaultInputError("Unknown user.")
+    moderator = is_moderator(writer.user_id)
+    if user["is_blocked"]:
+        return FaultResult(error=ERR.BLOCKED)
+    if not flag_on and not moderator:
+        return FaultResult(error=ERR.DISABLED)
+    return _Who(writer.user_id, writer.source, moderator, user["created"], flag_on)
+
+
+def _start_moderator(writer: Writer) -> "_Who | FaultResult":
+    who = _start(writer)
+    if isinstance(who, _Who) and not who.moderator:
+        raise PermissionError("Moderators only.")
+    return who
+
+
+def _replay(who: _Who, client_key: uuid.UUID | None) -> FaultResult | None:
+    """Step 3: a key this user already used, in either table and retracted or not,
+    answers with the earlier result and writes nothing."""
+    if who.user_id is None or client_key is None:
+        return None
+    report = Report.all_objects.filter(
+        reporter_id=who.user_id, client_key=client_key
+    ).first()
+    if report is not None:
+        if report.issue_id is None:
+            outcome = OUT.SENT_TO_MODERATORS
+        elif report.type == ReportType.RESOLUTION and report.from_new_account:
+            outcome = OUT.RECORDED_NOT_COUNTED
+        else:
+            outcome = OUT.RECORDED
+        return FaultResult(
+            outcome=outcome,
+            issue_id=report.issue_id,
+            entry_id=report_entry_id(report.pk),
+            asset_id=report.asset_id,
+            joined_existing=report.issue_id is not None and not report.opened_issue,
+        )
+    vote = (
+        Vote.all_objects.select_related("report")
+        .filter(user_id=who.user_id, client_key=client_key)
+        .first()
+    )
+    if vote is None:
+        return None
+    not_counted = not vote.is_upvote and vote.from_new_account
+    return FaultResult(
+        outcome=OUT.RECORDED_NOT_COUNTED if not_counted else OUT.RECORDED,
+        issue_id=vote.report.issue_id,
+        entry_id=vote_entry_id(vote.pk),
+        asset_id=vote.report.asset_id,
+        joined_existing=True,
+    )
+
+
+def _limit_reached(who: _Who, opening: bool, now: datetime) -> bool:
+    """Step 5: per rider per 24 hours, 5 new issues and 60 reports and votes, from
+    both tables with undone rows included. Moderators are exempt."""
+    if who.moderator:
+        return False
+    since = now - DAY
+    reports = Report.all_objects.filter(reporter_id=who.user_id, occurred_at__gt=since)
+    if opening and (
+        reports.filter(opened_issue=True).count() >= lifecycle.NEW_ISSUES_PER_DAY
+    ):
+        return True
+    votes = Vote.all_objects.filter(user_id=who.user_id, occurred_at__gt=since)
+    return reports.count() + votes.count() >= lifecycle.ENTRIES_PER_DAY
+
+
+def _problem_code(asset_type: str, problem: str, opening: bool) -> str | None:
+    """Step 7: the problem a claim names. None means PROBLEM_REQUIRED. A lift has
+    one problem: its opening report stores it, its votes store none."""
+    codes = [p.code for p in REGISTRY[asset_type].problems if p.blocks]
+    if problem and problem not in codes:
+        raise FaultInputError("Unknown problem for this kind of unit.")
+    if len(codes) == 1:
+        return codes[0] if opening else ""
+    if opening and not problem:
+        return None
+    return problem
+
+
+# -- the issue projection ----------------------------------------------------------
+
+
+def _open_issue(asset_id: int) -> Issue | None:
+    return Issue.objects.filter(
+        asset_id=asset_id,
+        severity=IssueSeverity.BLOCKS_USE,
+        state__in=OPEN_ISSUE_STATES,
+    ).first()
+
+
+def _previous_closed_at(issue: Issue, opened_at: datetime) -> datetime | None:
+    """When the unit's previous resolved issue closed (for `needs_review`)."""
+    return (
+        Issue.objects.filter(
+            asset_id=issue.asset_id,
+            severity=IssueSeverity.BLOCKS_USE,
+            state=IssueState.RESOLVED,
+            closed_at__lte=opened_at,
+        )
+        .exclude(pk=issue.pk)
+        .order_by("-closed_at")
+        .values_list("closed_at", flat=True)
+        .first()
+    )
+
+
+def _project(issue: Issue, entries: list[Entry], ev: Evaluation, now: datetime) -> bool:
+    """Write the evaluation into `issue` (unsaved) and sync its `Resolution`; True
+    when `needs_review` turned on. With no "broken" left the issue is withdrawn:
+    dismissed at `now`, keeping its stored times (a dismissed issue stays as it is)."""
+    if ev.opened_at is None:
+        if issue.state != IssueState.DISMISSED:
+            issue.state = IssueState.DISMISSED
+            issue.closed_at = now
+            issue.rider_count = 0
+            issue.needs_review = False
+            _sync_resolution(issue, ResolutionKind.WITHDRAWN, ())
+        return False
+    before = issue.needs_review
+    issue.state = IssueState(ev.state)
+    issue.problem = ev.problem
+    issue.rider_count = ev.rider_count
+    issue.opened_at = ev.opened_at
+    issue.last_broken_at = ev.last_broken_at or issue.last_broken_at
+    issue.last_entry_at = ev.last_entry_at or issue.last_entry_at
+    issue.confirmed_at = ev.confirmed_at
+    issue.first_working_at = ev.first_working_at
+    issue.closed_at = ev.closed_at
+    issue.needs_review = _needs_review(issue, entries)
+    closed = issue.state in (IssueState.RESOLVED, IssueState.DISMISSED)
+    kind = ResolutionKind(ev.resolution) if closed and ev.resolution else None
+    _sync_resolution(issue, kind, ev.resolves)
+    return issue.needs_review and not before
+
+
+def _needs_review(issue: Issue, entries: list[Entry]) -> bool:
+    """Rule 14 for a projected issue; reads the unit's previous resolved issue as
+    stored, so that one must be saved first."""
+    if issue.state == IssueState.DISMISSED or issue.opened_at is None:
+        return False
+    previous = _previous_closed_at(issue, issue.opened_at)
+    return lifecycle.needs_review(entries, issue.reviewed_at, previous)
+
+
+def _sync_resolution(
+    issue: Issue, kind: ResolutionKind | None, resolves: Sequence[str]
+) -> None:
+    """One live `Resolution` per closed issue, linking the live "broken" reports it
+    resolves; soft-deleted when the issue reopens or closes another way."""
+    live = Resolution.available_objects.filter(issue=issue).first()
+    report_ids = {uuid.UUID(e[2:]) for e in resolves if e.startswith("r:")}
+    if live is not None:
+        linked = set(
+            ReportResolution.objects.filter(resolution=live).values_list(
+                "report_id", flat=True
+            )
+        )
+        if live.kind == kind and linked == report_ids:
+            return
+        Resolution.available_objects.filter(pk=live.pk).update(is_removed=True)
+    if kind is None:
+        return
+    resolution = Resolution.objects.create(issue=issue, kind=kind)
+    ReportResolution.objects.bulk_create(
+        ReportResolution(resolution=resolution, report_id=pk) for pk in report_ids
+    )
+
+
+def _recompute(issue: Issue, now: datetime) -> tuple[Evaluation, bool]:
+    """Re-read `issue`'s live entries and store what they decide. Returns the
+    evaluation and whether `needs_review` turned on."""
+    entries = load_entries([issue.pk])[issue.pk]
+    ev = lifecycle.evaluate(entries)
+    flagged = _project(issue, entries, ev, now)
+    issue.save()
+    return ev, flagged
+
+
+def _system_row(issue: Issue, kind: ReportType, at: datetime) -> Report:
+    return Report.objects.create(
+        type=kind,
+        issue=issue,
+        asset_id=issue.asset_id,
+        reporter=None,
+        source=ReportSource.SYSTEM,
+        occurred_at=at,
+    )
+
+
+def _apply_due_close(asset_id: int, flag_on: bool, now: datetime) -> bool:
+    """Step 4 (and the sweep): close the unit's open issue if its 72-hour close is
+    due, dated when it fell due. Closes nothing while the flag is off. The asset
+    lock must be held; the issue is re-read and re-evaluated here."""
+    issue = _open_issue(asset_id) if flag_on else None
+    if issue is None:
+        return False
+    ev = lifecycle.evaluate(load_entries([issue.pk])[issue.pk])
+    due = lifecycle.auto_close_due(ev)
+    if due is None or due > now:
+        return False
+    _system_row(issue, ReportType.AUTO_RESOLVE, due)
+    _recompute(issue, now)
+    return True
+
+
+def _refresh_hidden(asset_id: int) -> None:
+    """Hide an unverified rider unit with no issue other than dismissed ones and no
+    team mark; show it otherwise. `.update()`: no history row per rider write."""
+    unit = (
+        Asset.objects.filter(pk=asset_id)
+        .values("source", "is_verified", "status", "is_hidden")
+        .first()
+    )
+    if unit is None:
+        return
+    hide = (
+        unit["source"] == AssetSource.RIDER
+        and not unit["is_verified"]
+        and unit["status"] != AssetStatus.UNDER_MAINTENANCE
+        and not Issue.objects.filter(asset_id=asset_id)
+        .exclude(state=IssueState.DISMISSED)
+        .exists()
+    )
+    if hide != unit["is_hidden"]:
+        Asset.objects.filter(pk=asset_id).update(is_hidden=hide)
+
+
+def _retract_auto_closes(issue_ids: Iterable[uuid.UUID]) -> None:
+    Report.available_objects.filter(
+        issue_id__in=list(issue_ids), type=ReportType.AUTO_RESOLVE
+    ).update(is_removed=True)
+
+
+@dataclass
+class _Settled:
+    # every re-evaluated issue's state after the settle
+    states: dict[uuid.UUID, str]
+    # (emptied issue, the issue it was combined into)
+    combined: list[tuple[uuid.UUID, uuid.UUID]]
+    # issues whose `needs_review` turned on
+    flagged: list[uuid.UUID]
+
+
+def _settle(
+    asset_id: int,
+    touched: set[uuid.UUID],
+    were_open: set[uuid.UUID],
+    *,
+    combine: bool,
+    flag_on: bool,
+    now: datetime,
+) -> _Settled | None:
+    """After an undo, a removal or a merge (build notes 5.2): re-evaluate the unit's
+    touched and open issues; hold open any issue that was open before and would now
+    be closed or overdue; combine two open issues into the older one (or, when
+    `combine` is False, return None and let the caller roll back); hold again; save;
+    then apply a due automatic close. The asset lock must be held. Issues opened
+    after a touched one are re-projected too: their `needs_review` reads when the
+    previous issue closed."""
+    since = Issue.objects.filter(pk__in=touched).aggregate(at=Min("opened_at"))["at"]
+    later = Q(opened_at__gte=since) if since is not None else Q(pk__in=())
+    issues = list(
+        Issue.objects.filter(asset_id=asset_id).filter(
+            Q(pk__in=touched | were_open) | Q(state__in=OPEN_ISSUE_STATES) | later
+        )
+    )
+    logs = load_entries(i.pk for i in issues)
+    evs = {pk: lifecycle.evaluate(log) for pk, log in logs.items()}
+    were_open = set(were_open)
+
+    def hold(issue: Issue) -> None:
+        if issue.pk in were_open and lifecycle.needs_hold(evs[issue.pk], now):
+            _system_row(issue, ReportType.HOLD, now)
+            logs[issue.pk] = load_entries([issue.pk])[issue.pk]
+            evs[issue.pk] = lifecycle.evaluate(logs[issue.pk])
+
+    for issue in issues:
+        hold(issue)
+    opens = sorted((i for i in issues if evs[i.pk].is_open), key=lambda i: i.created)
+    combined: list[tuple[uuid.UUID, uuid.UUID]] = []
+    if len(opens) > 1:
+        if not combine:
+            return None
+        keep = opens[0]
+        for other in opens[1:]:
+            _dismiss_as_duplicate(other, now)
+            # retracted reports too: the votes on them follow
+            Report.all_objects.filter(issue=other).update(issue=keep)
+            combined.append((other.pk, keep.pk))
+            issues.remove(other)
+        _retract_auto_closes([keep.pk])
+        logs[keep.pk] = load_entries([keep.pk])[keep.pk]
+        evs[keep.pk] = lifecycle.evaluate(logs[keep.pk])
+        were_open.add(keep.pk)
+        hold(keep)
+    reviewed_before = {i.pk: i.needs_review for i in issues}
+    # Closed ones first: the one-open-issue index is checked row by row.
+    for issue in sorted(issues, key=lambda i: evs[i.pk].is_open):
+        _project(issue, logs[issue.pk], evs[issue.pk], now)
+        issue.save()
+    _apply_due_close(asset_id, flag_on, now)
+    # `needs_review` reads the previous issue's close: settle it once all are saved.
+    flagged = []
+    stored = list(Issue.objects.filter(pk__in=[i.pk for i in issues]))
+    logs = load_entries(i.pk for i in stored)
+    for issue in stored:
+        review = _needs_review(issue, logs[issue.pk])
+        if review != issue.needs_review:
+            Issue.objects.filter(pk=issue.pk).update(needs_review=review)
+        if review and not reviewed_before[issue.pk]:
+            flagged.append(issue.pk)
+    states = {issue.pk: issue.state for issue in stored}
+    return _Settled(states, combined, flagged)
+
+
+def _dismiss_as_duplicate(issue: Issue, now: datetime) -> None:
+    """An issue emptied into another: saved as dismissed (duplicate) before its
+    reports move, because the one-open-issue index is checked at once."""
+    issue.state = IssueState.DISMISSED
+    issue.closed_at = now
+    issue.rider_count = 0
+    issue.needs_review = False
+    issue.save()
+    _sync_resolution(issue, ResolutionKind.DUPLICATE, ())
+
+
+# -- rider and moderator claims ------------------------------------------------------
+
+
+def _new_entry(
+    who: _Who,
+    kind: EntryKind,
+    entries: Sequence[Entry],
+    now: datetime,
+    *,
+    problem: str = "",
+    dispute: bool = False,
+) -> Entry:
+    """The claim about to be written, with the facts it will store. A rider's
+    `from_new_account`: first seen less than a day ago, on an issue somebody else
+    also reported broken."""
+    others = any(
+        e.kind is EntryKind.BROKEN and e.user_id != who.user_id for e in entries
+    )
+    new = (
+        who.rider
+        and who.first_seen is not None
+        and lifecycle.is_new_account(who.first_seen, now)
+        and others
+    )
+    return Entry(
+        id="new",
+        at=now,
+        created=now,
+        kind=kind,
+        user_id=who.user_id,
+        from_moderator=who.moderator,
+        from_new_account=bool(new),
+        is_dispute=dispute,
+        problem=problem,
+    )
+
+
+def _write_claim(
+    who: _Who,
+    issue: Issue,
+    entry: Entry,
+    client_key: uuid.UUID | None,
+    *,
+    opened: bool = False,
+    label_seen: str = "",
+    location_hint: str = "",
+) -> str:
+    """Step 8: a `Vote` for a claim on an open issue with nothing typed; a `Report`
+    when it opens the issue, carries typed text, or has no user (Django admin).
+    Returns the entry ID."""
+    facts = dict(
+        problem=entry.problem,
+        from_moderator=entry.from_moderator,
+        from_new_account=entry.from_new_account,
+        is_dispute=entry.is_dispute,
+        client_key=client_key,
+        occurred_at=entry.at,
+    )
+    broken = entry.kind is EntryKind.BROKEN
+    if who.user_id is not None and not (opened or label_seen or location_hint):
+        # A new vote points at the issue's oldest "broken" report, removed or not.
+        oldest = (
+            Report.all_objects.filter(issue=issue, type=ReportType.FUNCTIONAL_BREAKDOWN)
+            .order_by("occurred_at", "created", "id")
+            .first()
+        )
+        if oldest is None:
+            raise RuntimeError(f"issue {issue.pk} has no broken report")
+        vote = Vote.objects.create(
+            report=oldest, user_id=who.user_id, is_upvote=broken, source=who.source,
+            **facts,
+        )  # fmt: skip
+        return vote_entry_id(vote.pk)
+    report = Report.objects.create(
+        type=ReportType.FUNCTIONAL_BREAKDOWN if broken else ReportType.RESOLUTION,
+        issue=issue,
+        asset_id=issue.asset_id,
+        reporter_id=who.user_id,
+        source=who.source,
+        opened_issue=opened,
+        label_seen=label_seen,
+        location_hint=location_hint,
+        **facts,
+    )
+    return report_entry_id(report.pk)
+
+
+def _report_broken(
+    who: _Who,
+    asset: Asset,
+    *,
+    client_key: uuid.UUID | None,
+    issue_id: uuid.UUID | None,
+    problem: str,
+    label_seen: str,
+    location_hint: str,
+    now: datetime,
+) -> FaultResult:
+    """Steps 4 to 11 of a "broken" on a unit whose lock is held."""
+    _apply_due_close(asset.pk, who.flag_on, now)
+    if (
+        issue_id is not None
+        and not Issue.objects.filter(pk=issue_id, asset_id=asset.pk).exists()
+    ):
+        return _changed(asset_id=asset.pk)
+    issue = _open_issue(asset.pk)
+    opening = issue is None
+    if _limit_reached(who, opening, now):
+        return FaultResult(error=ERR.LIMIT_REACHED, asset_id=asset.pk)
+    code = _problem_code(asset.asset_type, problem, opening)
+    if code is None:
+        return FaultResult(error=ERR.PROBLEM_REQUIRED, asset_id=asset.pk)
+    if issue is None:
+        issue = Issue(
+            asset=asset,
+            severity=IssueSeverity.BLOCKS_USE,
+            problem=code,
+            state=IssueState.REPORTED,
+            opened_at=now,
+            last_broken_at=now,
+            last_entry_at=now,
+        )
+        try:
+            with transaction.atomic():
+                issue.save()
+        except IntegrityError:
+            # another write opened one without the asset lock
+            return _changed(asset_id=asset.pk)
+        entries: list[Entry] = []
+    else:
+        entries = load_entries([issue.pk])[issue.pk]
+    dispute = (
+        not opening and lifecycle.evaluate(entries).state == IssueState.FIX_REPORTED
+    )
+    new = _new_entry(who, EntryKind.BROKEN, entries, now, problem=code, dispute=dispute)
+    if not opening and lifecycle.is_repeat(entries, new):
+        return FaultResult(
+            outcome=OUT.ALREADY_SENT,
+            issue_id=issue.pk,
+            asset_id=asset.pk,
+            joined_existing=True,
+        )
+    entry_id = _write_claim(
+        who,
+        issue,
+        new,
+        client_key,
+        opened=opening,
+        label_seen=label_seen,
+        location_hint=location_hint,
+    )
+    _, flagged = _recompute(issue, now)
+    _refresh_hidden(asset.pk)
+    if opening and asset.asset_type == AssetType.LIFT:
+        _on_commit(AlertTrigger.NEW_LIFT_ISSUE, asset.pk, issue.pk)
+    if flagged:
+        _on_commit(AlertTrigger.NEEDS_REVIEW, asset.pk, issue.pk)
+    return FaultResult(
+        outcome=OUT.RECORDED,
+        issue_id=issue.pk,
+        entry_id=entry_id,
+        asset_id=asset.pk,
+        joined_existing=not opening,
+    )
+
+
+def _visible_unit(asset_id: int) -> Asset | None:
+    """Lock and read a unit riders may report; None if deleted or hidden."""
+    _lock(LOCK_ASSET, asset_id)
+    return Asset.objects.filter(pk=asset_id, is_hidden=False).first()
+
+
+@_fresh_reads
+def report_problem(
+    writer: Writer,
+    *,
+    client_key: uuid.UUID | None,
+    asset_id: int | None = None,
+    new_unit: NewUnit | None = None,
+    issue_id: uuid.UUID | None = None,
+    problem: str = "",
+    label_seen: str = "",
+    note: str = "",
+    now: datetime | None = None,
+) -> FaultResult:
+    """A "broken" claim (`reportAssetProblem`): opens an issue, or joins the open one
+    as a confirmation (rule 1). Exactly one of `asset_id` and `new_unit`; with
+    `new_unit` the unit is found or added first (`SIMILAR_UNIT` while listed units
+    may be the same one and `is_different_unit` is false). `problem` is required to
+    open an issue on a class with several. A note is refused until notes arrive (1b).
+    """
+    now = _now(now)
+    if (asset_id is None) == (new_unit is None):
+        raise FaultInputError("Send exactly one of assetId and newUnit.")
+    label_seen = _text(label_seen, "labelSeen")
+    unit = _clean_new_unit(new_unit) if new_unit is not None else None
+    if note:
+        return FaultResult(error=ERR.NOTE_REJECTED)
+    with transaction.atomic():
+        who = _start(writer)
+        if isinstance(who, FaultResult):
+            return who
+        if (earlier := _replay(who, client_key)) is not None:
+            return earlier
+        if unit is not None:
+            return _report_new_unit(who, unit, client_key, problem, label_seen, now)
+        asset = _visible_unit(asset_id)  # type: ignore[arg-type]
+        if asset is None:
+            return FaultResult(error=ERR.UNIT_GONE)
+        return _report_broken(
+            who,
+            asset,
+            client_key=client_key,
+            issue_id=issue_id,
+            problem=problem,
+            label_seen=label_seen,
+            location_hint="",
+            now=now,
+        )
+
+
+@_fresh_reads
+def report_working(
+    writer: Writer,
+    *,
+    asset_id: int,
+    client_key: uuid.UUID | None,
+    issue_id: uuid.UUID | None = None,
+    seen_last_broken_at: datetime | None = None,
+    note: str = "",
+    now: datetime | None = None,
+) -> FaultResult:
+    """An "It works now" claim (`reportAssetWorking`). On the open issue it may close
+    it (product spec 8.1); a moderator's closes it at once, if `seen_last_broken_at`
+    still matches (else `CHANGED`). With nothing open, a team-marked unit takes it as
+    a team claim for the moderators; any other unit answers `CHANGED`."""
+    now = _now(now)
+    if note:
+        return FaultResult(error=ERR.NOTE_REJECTED)
+    with transaction.atomic():
+        who = _start(writer)
+        if isinstance(who, FaultResult):
+            return who
+        if (earlier := _replay(who, client_key)) is not None:
+            return earlier
+        asset = _visible_unit(asset_id)
+        if asset is None:
+            return FaultResult(error=ERR.UNIT_GONE)
+        _apply_due_close(asset.pk, who.flag_on, now)
+        issue = _open_issue(asset.pk)
+        if issue_id is not None and (issue is None or issue.pk != issue_id):
+            return _changed(asset_id=asset.pk)
+        if issue is None:
+            if asset.status != AssetStatus.UNDER_MAINTENANCE:
+                return _changed(asset_id=asset.pk)
+            return _team_claim(who, asset, client_key, now)
+        if _limit_reached(who, False, now):
+            return FaultResult(error=ERR.LIMIT_REACHED, asset_id=asset.pk)
+        if who.moderator and seen_last_broken_at is None:
+            return _changed(asset_id=asset.pk, issue_id=issue.pk)
+        if seen_last_broken_at is not None and _ms(issue.last_broken_at) > _ms(
+            _naive_kl(seen_last_broken_at)
+        ):
+            return _changed(asset_id=asset.pk, issue_id=issue.pk)
+        entries = load_entries([issue.pk])[issue.pk]
+        new = _new_entry(who, EntryKind.WORKING, entries, now)
+        if lifecycle.is_repeat(entries, new):
+            return FaultResult(
+                outcome=OUT.ALREADY_SENT,
+                issue_id=issue.pk,
+                asset_id=asset.pk,
+                joined_existing=True,
+            )
+        entry_id = _write_claim(who, issue, new, client_key)
+        ev, flagged = _recompute(issue, now)
+        riders_closed = ev.resolution in (
+            ResolutionKind.REPORTER,
+            ResolutionKind.RIDERS,
+        )
+        if riders_closed and asset.asset_type == AssetType.LIFT:
+            _on_commit(AlertTrigger.LIFT_CLOSED_BY_RIDERS, asset.pk, issue.pk)
+        if flagged:
+            _on_commit(AlertTrigger.NEEDS_REVIEW, asset.pk, issue.pk)
+        outcome = OUT.RECORDED_NOT_COUNTED if new.from_new_account else OUT.RECORDED
+        return FaultResult(
+            outcome=outcome,
+            issue_id=issue.pk,
+            entry_id=entry_id,
+            asset_id=asset.pk,
+            joined_existing=True,
+        )
+
+
+def _team_claim(
+    who: _Who, asset: Asset, client_key: uuid.UUID | None, now: datetime
+) -> FaultResult:
+    """ "Works" on a team-marked unit with nothing open: a `RESOLUTION` report with no
+    issue for the moderators, once per rider per unit per 12 hours. The mark stays."""
+    if _limit_reached(who, False, now):
+        return FaultResult(error=ERR.LIMIT_REACHED, asset_id=asset.pk)
+    recent = Report.available_objects.filter(
+        reporter_id=who.user_id,
+        asset_id=asset.pk,
+        issue__isnull=True,
+        type=ReportType.RESOLUTION,
+        occurred_at__gt=now - REPEAT,
+    )
+    if who.rider and recent.exists():
+        return FaultResult(outcome=OUT.ALREADY_SENT, asset_id=asset.pk)
+    claim = Report.objects.create(
+        type=ReportType.RESOLUTION,
+        asset_id=asset.pk,
+        reporter_id=who.user_id,
+        source=who.source,
+        from_moderator=who.moderator,
+        client_key=client_key,
+        occurred_at=now,
+    )
+    entry_id = report_entry_id(claim.pk)
+    _on_commit(AlertTrigger.TEAM_MARK_CLAIM, asset.pk, entry_id=entry_id)
+    return FaultResult(
+        outcome=OUT.SENT_TO_MODERATORS, entry_id=entry_id, asset_id=asset.pk
+    )
+
+
+# -- undo, retract all, merge (build notes 5.2) --------------------------------------
+
+
+@_fresh_reads
+def retract(
+    writer: Writer, entry_id: str, *, now: datetime | None = None
+) -> FaultResult:
+    """Undo (`retractAssetEntry`): the caller's own entry, at most 15 minutes old.
+    Retracts it and its issue's automatic closes, holds open an issue that was open
+    and would now close, then applies a due close. `UNDO_REFUSED` if the unit would
+    have two open issues. "Not found" and "not yours" answer alike (`CHANGED`); an
+    entry already undone answers as the first undo did."""
+    now = _now(now)
+    kind, pk = parse_entry_id(entry_id)
+    if writer.user_id is None:
+        raise FaultInputError("Only a signed-in user undoes their own entry.")
+    with transaction.atomic():
+        who = _start(writer)
+        if isinstance(who, FaultResult):
+            return who
+        row = _own_entry(kind, pk, writer.user_id)
+        if row is None:
+            return _changed()
+        asset_id, issue_id = row
+        _lock(LOCK_ASSET, asset_id)
+        model = Report if kind == "r" else Vote
+        entry = model.all_objects.get(pk=pk)
+        result = FaultResult(
+            outcome=OUT.RECORDED,
+            issue_id=issue_id,
+            entry_id=entry_id,
+            asset_id=asset_id,
+        )
+        if entry.is_removed:
+            return result
+        if not lifecycle.can_undo(entry.occurred_at, now):
+            return FaultResult(
+                error=ERR.UNDO_EXPIRED, issue_id=issue_id, asset_id=asset_id
+            )
+        if issue_id is None:  # a team claim (or an old row)
+            model.all_objects.filter(pk=pk).update(is_removed=True)
+            return result
+        _apply_due_close(asset_id, who.flag_on, now)
+        open_issue = _open_issue(asset_id)
+        were_open = {open_issue.pk} if open_issue else set()
+        point = transaction.savepoint()
+        model.all_objects.filter(pk=pk).update(is_removed=True)
+        _retract_auto_closes([issue_id])
+        settled = _settle(
+            asset_id, {issue_id}, were_open, combine=False, flag_on=who.flag_on, now=now
+        )
+        if settled is None:
+            transaction.savepoint_rollback(point)
+            return FaultResult(
+                error=ERR.UNDO_REFUSED, issue_id=issue_id, asset_id=asset_id
+            )
+        transaction.savepoint_commit(point)
+        _refresh_hidden(asset_id)
+        for flagged in settled.flagged:
+            _on_commit(AlertTrigger.NEEDS_REVIEW, asset_id, flagged)
+        return result
+
+
+def _own_entry(kind: str, pk: str, user_id: int) -> tuple[int, uuid.UUID | None] | None:
+    """(asset ID, issue ID) of the user's own report or vote, removed or not."""
+    if kind == "r":
+        found = Report.all_objects.filter(pk=pk, reporter_id=user_id).values_list(
+            "asset_id", "issue_id"
+        )
+    else:
+        found = Vote.all_objects.filter(pk=pk, user_id=user_id).values_list(
+            "report__asset_id", "report__issue_id"
+        )
+    row = found.first()
+    if row is None or row[0] is None:
+        return None
+    return row
+
+
+@_fresh_reads
+def retract_all_by_user(
+    user_id: int, *, now: datetime | None = None, dry_run: bool = False
+) -> RetractAllResult:
+    """Django admin's "retract all and block" (product spec 8.4): block the account,
+    retract its reports and votes and the automatic closes on those issues, hold
+    open what would close, combine two open issues of a unit into the older one,
+    withdraw an issue with no "broken" left, then apply due closes. Never closes an
+    issue that still has a "broken". With `dry_run` it reports what it would do and
+    changes nothing. Sends no alerts."""
+    from common.models import User
+
+    now = _now(now)
+    result = RetractAllResult()
+    with transaction.atomic():
+        _lock(LOCK_USER, user_id)
+        if not User.objects.filter(pk=user_id).update(is_blocked=True):
+            raise FaultInputError("Unknown user.")
+        flag_on = assets_enabled()
+        reports = Report.available_objects.filter(reporter_id=user_id)
+        votes = Vote.available_objects.filter(user_id=user_id)
+        asset_ids = set(reports.exclude(asset=None).values_list("asset_id", flat=True))
+        asset_ids |= set(
+            votes.exclude(report__asset=None).values_list("report__asset_id", flat=True)
+        )
+        for asset_id in sorted(asset_ids):
+            _lock(LOCK_ASSET, asset_id)
+        for asset_id in sorted(asset_ids):
+            _apply_due_close(asset_id, flag_on, now)
+            mine = reports.filter(asset_id=asset_id)
+            my_votes = votes.filter(report__asset_id=asset_id)
+            touched = set(mine.exclude(issue=None).values_list("issue_id", flat=True))
+            touched |= set(
+                my_votes.exclude(report__issue=None).values_list(
+                    "report__issue_id", flat=True
+                )
+            )
+            before = dict(
+                Issue.objects.filter(asset_id=asset_id).values_list("pk", "state")
+            )
+            were_open = {pk for pk, s in before.items() if s in OPEN_ISSUE_STATES}
+            result.reports += mine.update(is_removed=True)
+            result.votes += Vote.available_objects.filter(
+                pk__in=list(my_votes.values_list("pk", flat=True))
+            ).update(is_removed=True)
+            _retract_auto_closes(touched)
+            settled = _settle(
+                asset_id, touched, were_open, combine=True, flag_on=flag_on, now=now
+            )
+            if settled is None:
+                raise RuntimeError("combine=True never refuses")
+            emptied = {gone for gone, _ in settled.combined}
+            for pk, state in settled.states.items():
+                was = before.get(pk)
+                if pk in emptied:
+                    continue
+                if state in OPEN_ISSUE_STATES and was not in OPEN_ISSUE_STATES:
+                    result.reopened.append(pk)
+                if state == IssueState.DISMISSED and was != IssueState.DISMISSED:
+                    result.withdrawn.append(pk)
+            result.combined += settled.combined
+            _refresh_hidden(asset_id)
+        if dry_run:
+            transaction.set_rollback(True)
+    return result
+
+
+@_fresh_reads
+def merge_units(
+    source_id: int, target_id: int, *, now: datetime | None = None
+) -> FaultResult:
+    """Django admin's "merge into another unit" (not undoable): `source` must be an
+    unverified, unmarked unit of the target's station and class. Moves its issues,
+    reports (team claims and retracted rows included) and photos (`AssetMedia`,
+    dropping ones the target already has), combines two open issues into the older
+    one, holds open what would close, applies a due close, then deletes `source`.
+    Sends no alerts."""
+    now = _now(now)
+    if source_id == target_id:
+        raise FaultInputError("A unit cannot be merged into itself.")
+    with transaction.atomic():
+        for pk in sorted((source_id, target_id)):
+            _lock(LOCK_ASSET, pk)
+        units = Asset.objects.in_bulk([source_id, target_id])
+        source, target = units.get(source_id), units.get(target_id)
+        if source is None or target is None:
+            return FaultResult(error=ERR.UNIT_GONE)
+        if (source.station_id, source.asset_type) != (
+            target.station_id,
+            target.asset_type,
+        ):
+            raise FaultInputError("Both units must be of one station and class.")
+        if source.is_verified or source.status == AssetStatus.UNDER_MAINTENANCE:
+            raise FaultInputError("Only an unverified unit without a team mark merges.")
+        flag_on = assets_enabled()
+        for unit in (source, target):
+            _apply_due_close(unit.pk, flag_on, now)
+        opens = [i for i in (_open_issue(source.pk), _open_issue(target.pk)) if i]
+        if len(opens) == 2:
+            # Combine before the move: the one-open-issue index is checked at once.
+            keep, other = sorted(opens, key=lambda i: i.created)
+            _dismiss_as_duplicate(other, now)
+            Report.all_objects.filter(issue=other).update(issue=keep)
+            _retract_auto_closes([keep.pk])
+        moved = set(Issue.objects.filter(asset=source).values_list("pk", flat=True))
+        Issue.objects.filter(asset=source).update(asset=target)
+        Report.all_objects.filter(asset=source).update(asset=target)
+        AssetMedia.objects.filter(
+            asset=source,
+            media__in=AssetMedia.objects.filter(asset=target).values("media"),
+        ).delete()
+        AssetMedia.objects.filter(asset=source).update(asset=target)
+        were_open = {i.pk for i in opens}
+        _settle(
+            target.pk, moved | were_open, were_open, combine=True, flag_on=flag_on,
+            now=now,
+        )  # fmt: skip
+        source.delete()
+        _refresh_hidden(target.pk)
+        kept = _open_issue(target.pk)
+        return FaultResult(
+            outcome=OUT.RECORDED,
+            asset_id=target.pk,
+            issue_id=kept.pk if kept else None,
+        )
+
+
+# -- moderation ------------------------------------------------------------------------
+
+
+@_fresh_reads
+def moderate_issue(
+    writer: Writer,
+    issue_id: uuid.UUID,
+    *,
+    dismiss: DismissReason | None = None,
+    mark_reviewed: bool = False,
+    seen_last_broken_at: datetime | None = None,
+    now: datetime | None = None,
+) -> FaultResult:
+    """Dismiss an open issue (wrong report or duplicate) and/or mark it reviewed
+    (`moderateAssetIssue`). A dismissal needs the `last_broken_at` the moderator's
+    page showed: a newer "broken", or an issue no longer open, answers `CHANGED`
+    and changes nothing. Moderators and Django admin only."""
+    now = _now(now)
+    if dismiss is None and not mark_reviewed:
+        raise FaultInputError("Nothing to do.")
+    if dismiss is not None and seen_last_broken_at is None:
+        raise FaultInputError("Dismissing needs the time the page showed.")
+    with transaction.atomic():
+        who = _start_moderator(writer)
+        if isinstance(who, FaultResult):
+            return who
+        asset_id = Issue.objects.filter(pk=issue_id).values_list("asset_id", flat=True)
+        if not asset_id:
+            return _changed()
+        asset_id = asset_id[0]
+        _lock(LOCK_ASSET, asset_id)
+        result = FaultResult(outcome=OUT.RECORDED, issue_id=issue_id, asset_id=asset_id)
+        if dismiss is not None:
+            _apply_due_close(asset_id, who.flag_on, now)
+            issue = Issue.objects.get(pk=issue_id)
+            seen = _ms(_naive_kl(seen_last_broken_at))  # type: ignore[arg-type]
+            if issue.state not in OPEN_ISSUE_STATES or _ms(issue.last_broken_at) > seen:
+                return _changed(issue_id=issue_id, asset_id=asset_id)
+            Report.objects.create(
+                type=ReportType.DISMISS,
+                dismiss_reason=dismiss,
+                issue=issue,
+                asset_id=asset_id,
+                reporter_id=who.user_id,
+                source=who.source,
+                from_moderator=True,
+                occurred_at=now,
+            )
+            _recompute(issue, now)
+            _refresh_hidden(asset_id)
+        if mark_reviewed:
+            issue = Issue.objects.get(pk=issue_id)
+            issue.reviewed_at = now
+            _recompute(issue, now)
+        return result
+
+
+@_fresh_reads
+def settle_team_claim(entry_id: str, *, now: datetime | None = None) -> FaultResult:
+    """Mark a team claim seen (`reviewed_at`): a "works" on a team-marked unit with
+    no issue. Anything else answers `CHANGED`. Django admin in 1a."""
+    now = _now(now)
+    kind, pk = parse_entry_id(entry_id)
+    claims = Report.all_objects.filter(
+        pk=pk if kind == "r" else None,
+        type=ReportType.RESOLUTION,
+        issue__isnull=True,
+        asset__isnull=False,
+    )
+    if kind != "r" or not claims.update(reviewed_at=now):
+        return _changed()
+    return FaultResult(outcome=OUT.RECORDED, entry_id=entry_id)
+
+
+@_fresh_reads
+def verify_unit(asset_id: int, *, now: datetime | None = None) -> FaultResult:
+    """A moderator checked a rider or imported unit: verified, and never hidden
+    again. Saved with history. Django admin in 1a."""
+    now = _now(now)
+    with transaction.atomic():
+        _lock(LOCK_ASSET, asset_id)
+        unit = Asset.objects.filter(pk=asset_id).first()
+        if unit is None:
+            return FaultResult(error=ERR.UNIT_GONE)
+        if not unit.is_verified or unit.is_hidden:
+            unit.is_verified, unit.is_hidden = True, False
+            unit.verified_at = unit.verified_at or now
+            unit.save(update_fields=["is_verified", "is_hidden", "verified_at"])
+        return FaultResult(outcome=OUT.RECORDED, asset_id=asset_id)
+
+
+# -- adding a unit (build notes 5.5) ---------------------------------------------------
+
+
+def _clean_items(name: str, values: Sequence[str], cap: int) -> list[str]:
+    """Upper-cased, de-duplicated items checked with the model's own validators."""
+    if len(values) > cap:
+        raise FaultInputError(f"{name}: at most {cap}.")
+    base = Asset._meta.get_field(name).base_field  # type: ignore[union-attr]
+    out: list[str] = []
+    for raw in values:
+        value = str(raw).strip().upper()
+        try:
+            base.run_validators(value)
+        except ValidationError as exc:
+            raise FaultInputError(f"{name}: {exc.messages[0]}") from None
+        if value not in out:
+            out.append(value)
+    return out
+
+
+def _clean_new_unit(unit: NewUnit) -> NewUnit:
+    """Step 1: well-formed details (no query). The station and line are checked
+    under the lock."""
+    if unit.kind not in REGISTRY:
+        raise FaultInputError("Unknown kind of unit.")
+    levels = _clean_items("levels", unit.levels, MAX_LEVELS)
+    if set(levels) - set(StationLevel.values):
+        raise FaultInputError("Unknown level.")
+    entrance = (unit.entrance or "").strip().upper()
+    if entrance:
+        try:
+            Asset._meta.get_field("entrance").run_validators(entrance)
+        except ValidationError as exc:
+            raise FaultInputError(f"entrance: {exc.messages[0]}") from None
+    if unit.going_up is not None and unit.kind != AssetType.ESCALATOR:
+        raise FaultInputError("Only escalators have a direction.")
+    return NewUnit(
+        station_id=unit.station_id,
+        kind=unit.kind,
+        levels=levels,
+        floor_labels=_clean_items("floor_labels", unit.floor_labels, MAX_FLOOR_LABELS),
+        location_hint=_text(unit.location_hint, "locationHint"),
+        line_id=unit.line_id,
+        platforms=_clean_items("platforms", unit.platforms, MAX_PLATFORMS),
+        entrance=entrance,
+        going_up=unit.going_up,
+        inside_gates=unit.inside_gates,
+        is_different_unit=unit.is_different_unit,
+    )
+
+
+def _check_place(unit: NewUnit) -> None:
+    if not Station.objects.filter(pk=unit.station_id).exists():
+        raise FaultInputError("Unknown station.")
+    if (
+        unit.line_id is not None
+        and not StationLine.objects.filter(
+            station_id=unit.station_id, line_id=unit.line_id
+        ).exists()
+    ):
+        raise FaultInputError("That line does not serve this station.")
+
+
+def _rules_out(asset: Asset, unit: NewUnit) -> bool:
+    """A listed unit is not the described one if a detail known on both sides
+    differs: line, platforms (nothing in common), entrance, side of the gates, or
+    floors or floor labels where neither set contains the other. Direction never
+    rules out."""
+    if asset.line_id and unit.line_id and asset.line_id != unit.line_id:
+        return True
+    if (
+        asset.platforms
+        and unit.platforms
+        and not set(asset.platforms) & set(unit.platforms)
+    ):
+        return True
+    if asset.entrance and unit.entrance and asset.entrance != unit.entrance:
+        return True
+    gates = (asset.inside_gates, unit.inside_gates)
+    if None not in gates and gates[0] != gates[1]:
+        return True
+    for mine, theirs in (
+        (asset.levels, unit.levels),
+        (asset.floor_labels, unit.floor_labels),
+    ):
+        a, b = set(mine), set(theirs)
+        if a and b and not (a <= b or b <= a):
+            return True
+    return False
+
+
+def _same_details(asset: Asset, unit: NewUnit) -> bool:
+    return (
+        asset.line_id == unit.line_id
+        and set(asset.levels) == set(unit.levels)
+        and set(asset.floor_labels) == set(unit.floor_labels)
+        and set(asset.platforms) == set(unit.platforms)
+        and asset.entrance == unit.entrance
+        and asset.going_up == unit.going_up
+        and asset.inside_gates == unit.inside_gates
+    )
+
+
+def similar_units(unit: NewUnit) -> list[Asset]:
+    """Visible units of the station and class that nothing rules out (the
+    `similarAssets` query): candidates before anything is written. Validates."""
+    unit = _clean_new_unit(unit)
+    _check_place(unit)
+    return _candidates(unit)
+
+
+def _candidates(unit: NewUnit) -> list[Asset]:
+    listed = Asset.objects.filter(
+        station_id=unit.station_id, asset_type=unit.kind, is_hidden=False
+    ).order_by("pk")
+    return [a for a in listed if not _rules_out(a, unit)]
+
+
+def _report_new_unit(
+    who: _Who,
+    unit: NewUnit,
+    client_key: uuid.UUID | None,
+    problem: str,
+    label_seen: str,
+    now: datetime,
+) -> FaultResult:
+    """Steps 3 to 6 of build notes 5.5, after the replay check."""
+    _check_place(unit)
+    _lock_station_class(unit.station_id, unit.kind)
+    candidates = _candidates(unit)
+    if candidates and not unit.is_different_unit:
+        return FaultResult(
+            error=ERR.SIMILAR_UNIT, similar_asset_ids=tuple(a.pk for a in candidates)
+        )
+    if _problem_code(unit.kind, problem, True) is None:
+        return FaultResult(error=ERR.PROBLEM_REQUIRED)
+    if _limit_reached(who, True, now):
+        return FaultResult(error=ERR.LIMIT_REACHED)
+    hidden = Asset.objects.filter(
+        station_id=unit.station_id, asset_type=unit.kind, is_hidden=True
+    ).order_by("pk")
+    asset = next((a for a in hidden if _same_details(a, unit)), None)
+    point = transaction.savepoint()
+    if asset is not None:
+        # shown again by the report below
+        _lock(LOCK_ASSET, asset.pk)
+        asset.refresh_from_db()
+    else:
+        asset = Asset(
+            station_id=unit.station_id,
+            asset_type=unit.kind,
+            status=AssetStatus.IN_OPERATION,
+            source=AssetSource.RIDER,
+            is_verified=False,
+            line_id=unit.line_id,
+            levels=list(unit.levels),
+            floor_labels=list(unit.floor_labels),
+            platforms=list(unit.platforms),
+            entrance=unit.entrance,
+            going_up=unit.going_up,
+            inside_gates=unit.inside_gates,
+        )
+        asset.short_description = unit_name_for(asset)
+        asset.save()
+    added = asset.pk is not None and not hidden.filter(pk=asset.pk).exists()
+    result = _report_broken(
+        who,
+        asset,
+        client_key=client_key,
+        issue_id=None,
+        problem=problem,
+        label_seen=label_seen,
+        location_hint=unit.location_hint,
+        now=now,
+    )
+    if result.error is not None:
+        transaction.savepoint_rollback(point)
+        return result
+    transaction.savepoint_commit(point)
+    if added:
+        _on_commit(AlertTrigger.RIDER_ADDED_UNIT, asset.pk)
+    return result
+
+
+# -- the hourly sweep (build notes 5.4) ---------------------------------------------
+
+
+@_fresh_reads
+def sweep(now: datetime | None = None) -> int:
+    """Close every quiet one-report issue whose 72-hour close is due, one issue per
+    transaction under its asset lock, re-read and re-evaluated before writing.
+    Idempotent. Closes nothing while the flag is off. Returns how many it closed."""
+    now = _now(now)
+    due = Issue.objects.filter(
+        severity=IssueSeverity.BLOCKS_USE,
+        state=IssueState.FIX_REPORTED,
+        confirmed_at__isnull=True,
+        first_working_at__lte=now - timedelta(hours=lifecycle.QUIET_CLOSE_HOURS),
+    ).values_list("asset_id", flat=True)
+    closed = 0
+    for asset_id in list(due):
+        with transaction.atomic():
+            _lock(LOCK_ASSET, asset_id)
+            closed += _apply_due_close(asset_id, assets_enabled(), now)
+    return closed
