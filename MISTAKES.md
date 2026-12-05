@@ -10,6 +10,20 @@
 
 ## Traps
 
+### [2026-12-05] operation: `Asset.officialid` was unique across the whole network
+
+**Problem**: Two stations could not list units with the same operator tag ("L1", "E2"), although tags are only meaningful within a station: the second save failed on `operation_asset_unique_officialid`. Two blank IDs entered as `""` (rather than NULL) clashed too.
+**Root Cause**: The constraint was `UniqueConstraint(fields=["officialid"])`, written when the column was meant as a global ID.
+**Fix**: Migration `operation/0020_asset_fault_tracking` replaces it with a partial unique `(station, asset_type, officialid)` where `officialid` is neither NULL nor empty. No existing row can violate it (it is narrower). Tests: `operation/test_asset_faults.py` (`AssetColumnTests.test_officialid_is_unique_per_station_and_class`, `test_missing_officialids_never_clash`). (uncommitted)
+**Prevention**: Scope a natural key to where it is unique in the world (here: one station, one class), and exclude NULL and `""` from a partial unique index on an optional text column.
+
+### [2026-12-05] reporting: a soft-deletable model's default manager, relations and admin hide removed rows
+
+**Problem**: `Report`, `Resolution` and (from migration `reporting/0002`) `Vote` are django-model-utils `SoftDeletableModel`s. Their default manager `objects` filters `is_removed=False`, and Django uses the default manager for reverse relations (`report.vote_set`), M2M managers (`resolution.reports`) and the admin. A retracted report linked to a resolution is missing from `resolution.reports.all()`; an admin list without an override never shows a retracted vote; a merge, combine or replay that reads through a relation silently drops retracted rows and the votes that point at them.
+**Root Cause**: The soft-delete filter sits on the default manager, so every API built on it inherits the filter. `objects` is also deprecated by django-model-utils (a later release will include removed rows), so its meaning will change.
+**Fix**: Read live rows with `available_objects`; read every row with `all_objects` or through the link table (`ReportResolution`). The reporting admin's `LockedAdminMixin.get_queryset` uses `all_objects`. Found by `reporting/test_asset_faults.py` (`MigrationOverOldRowsTests`). (uncommitted)
+**Prevention**: In `reporting`, never read through `objects` or a relation where a removed row matters (merge, combine, retract-all, replay, limits, admin); name the manager explicitly.
+
 ### [2026-12-05] telegram_provider: the webhook accepted any request
 
 **Problem**: `POST /telegram_provider/` logged and dispatched every body it received. Anyone who could reach the URL could send a made-up update and act as any linked rider whose numeric Telegram ID they knew, admin-only `/approve` included (it checks the Firebase claim of the linked account, not where the update came from).
