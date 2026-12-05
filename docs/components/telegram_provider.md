@@ -83,13 +83,13 @@
 
 ### Settings consumed
 
-- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_TLD`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_ADMIN_CHAT_ID` (`rosak/settings.py` ~L508-513). The admin chat is used by `error_handler`, by `send_message`'s dead-letter ping, and by `incident.tasks` official-post notifications. A blank value disables all three. `TELEGRAM_WEBHOOK_SECRET` (default empty) is read per request by the view and at start by `register_webhook`; in production, supply it from a Kubernetes Secret. `VERIFICATION_CODE_EXPIRE_MINUTES` (5) is read by the `/verify` handler and by `common`'s sweep.
-- `TELEGRAM_CLEANUP_DAYS` (default 30) and `TELEGRAM_HTTPX_TIMEOUT` (default 30), `settings.py` ~L514-515. Parsed with `int(...)` / `float(...)`, so an env override is a number; the consuming code (`cleanup_telegram_logs`, `apps.py`) does no coercion of its own.
+- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_TLD`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_ADMIN_CHAT_ID`, `TELEGRAM_MODERATOR_CHAT_ID` (`rosak/settings.py` ~L510-518). The admin chat is used by `error_handler`, by `send_message`'s dead-letter ping, and by `incident.tasks` official-post notifications. A blank value disables all three. `TELEGRAM_MODERATOR_CHAT_ID` (default empty) is the moderators' group for station equipment alerts, sent by `reporting.tasks` through `send_message`; empty turns the alerts off (nothing queued, sent or logged). It must not be the admin chat, which gets raw error dumps. `TELEGRAM_WEBHOOK_SECRET` (default empty) is read per request by the view and at start by `register_webhook`; in production, supply it from a Kubernetes Secret. `VERIFICATION_CODE_EXPIRE_MINUTES` (5) is read by the `/verify` handler and by `common`'s sweep.
+- `TELEGRAM_CLEANUP_DAYS` (default 30) and `TELEGRAM_HTTPX_TIMEOUT` (default 30), `settings.py` ~L519-520. Parsed with `int(...)` / `float(...)`, so an env override is a number; the consuming code (`cleanup_telegram_logs`, `apps.py`) does no coercion of its own.
 - `ENVIRONMENT` (via `env_url_dict` in `handlers.py`, whose hostnames duplicate config) and `TIME_ZONE`.
 
 ### Dependencies
 
-`python-telegram-bot` (`Application`, `CommandHandler`, `MessageHandler`, `Update`, `ReactionEmoji`, `BadRequest`, `NetworkError`, `RetryAfter`), `django_asgi_lifespan`, `httpx`, `requests`, `asgiref`, DRF, `model_utils.TimeStampedModel`. Admin uses `advanced_filters` and `generic.admin.JsonPrettifyAdminMixin`. Cross-app imports: `common` (User, UserVerificationCode, TemporaryMedia, ClearanceType), `operation` (Line, Vehicle, VehicleLine, VehicleStatus), `spotting` (Event and enums), `incident` (`SocialMediaLink` for `/approve` and `/deletelink`).
+`python-telegram-bot` (`Application`, `CommandHandler`, `MessageHandler`, `Update`, `ReactionEmoji`, `BadRequest`, `NetworkError`, `RetryAfter`), `django_asgi_lifespan`, `httpx`, `requests`, `asgiref`, DRF, `model_utils.TimeStampedModel`. Admin uses `advanced_filters` and `generic.admin.JsonPrettifyAdminMixin`. Cross-app imports: `common` (User, UserVerificationCode, TemporaryMedia, ClearanceType), `operation` (Line, Vehicle, VehicleLine, VehicleStatus), `spotting` (Event and enums), `incident` (`SocialMediaLink` for `/approve` and `/deletelink`). Imported by `incident`, `spotting` and `reporting` (`reporting.tasks`, function-local `send_message`).
 
 ## ⚙️ Internal State & Logic
 

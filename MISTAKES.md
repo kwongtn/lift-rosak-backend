@@ -10,6 +10,13 @@
 
 ## Traps
 
+### [2026-12-05] celery: publishing can block for minutes when Valkey is unreachable
+
+**Problem**: `task.delay()` / `apply_async()` with the default settings stayed blocked for more than 25 s (measured, then stopped) against a broker address that accepts and never answers, or that drops the SYN. In a request (an `on_commit` hook) that is a rider waiting.
+**Root Cause**: `CELERY_BROKER_CONNECTION_TIMEOUT = 2` does not reach the Redis transport's sockets (kombu's redis `socket_connect_timeout` and `socket_timeout` stay `None`), and the default publish retry policy retries on top. `CELERY_BROKER_CONNECTION_MAX_RETRY` is not a Celery setting at all (the key is `broker_connection_max_retries`), so it is silently ignored.
+**Fix**: The moderator alerts publish on their own connection: `app.connection_for_write(transport_options={"max_retries": 0, "socket_connect_timeout": 1, "socket_timeout": 1})` and `apply_async(..., connection=connection, retry=False)`, inside a try that logs the exception type only (`reporting/services/alerts.py::_publish`). Measured: at most 1.0 s. Tests: `reporting/test_fault_alerts.py` (`test_publishing_is_one_short_attempt`, `test_a_broker_error_is_swallowed_and_logged`). (uncommitted) Not fixed globally.
+**Prevention**: Any enqueue on a request path should do the same. Other enqueues still use the default path: the on-commit ones (`incident/services/incidents.py::_enqueue_push`, `common/signals.py`) and the X webhook's `incident/views.py::_enqueue_notification`, on a request X wants answered within 10 s.
+
 ### [2026-12-05] common: a Django admin action without `permissions` runs for view-only staff
 
 **Problem**: "Unlink Telegram account" on the `UserAdmin` list declared no permission, so any staff user who could open the list could unlink any rider's Telegram account. Never released.
@@ -621,18 +628,6 @@
 **Fix**: _Not fixed._ Always write `custom_line_id` and resolve via the `custom_line__mapped_lines` join seeded by a data migration; use `.date()` explicitly in the defined timezone; raise an explicit exception for an unknown short code; populate `Snapshot.url`.
 **Prevention**: Forbid hardcoded PKs; validate external payload shapes with explicit errors, not `assert`.
 
-### [2026-08-24] reporting: dormant GraphQL layer — enums, uniqueness, authz
-
-**Problem**: The `reporting` app is parked with a broken surface:
-
-- `reporting/schema/filters.py` and `inputs.py` import `reporting.schema.enums`, which does not exist; `Report.type` is a plain `TextField(choices=...)`, so `strawberry.auto` renders `String`, not the `ReportType` enum.
-- `ReportFilter.filter_types` filters `report_type__in` while the model field is `type`; no `UniqueConstraint` on `Vote(report, user)` (repeated `createVote` stuffs the ballot), and the same missing uniqueness on `ReportMedia`/`ReportResolution` allows duplicate attachments/links (compare `operation.AssetMedia`).
-- Auto-generated `delete_reports` / `delete_vote` carry no `permission_classes`, and `VoteInput.user_id` / `ReportInput.reporter_id` are client-supplied, so any caller can vote or file as any user.
-
-**Root Cause**: The scaffolded GraphQL layer was never completed; the model used plain choices instead of `TextChoicesField`; authz was never reviewed.
-**Fix**: _Not fixed._ Create a Strawberry enum over `reporting.enums.ReportType` per `generic/schema/enums.py` and switch `Report.type` to `TextChoicesField(choices_enum=…)`; fix the filter to `type__in`; add uniqueness plus an idempotent `toggle_vote` deriving `user_id` from `info.context.user.id`; derive voter/reporter server-side and gate mutations `IsLoggedIn+IsRecaptcha` with owner-delete checks.
-**Prevention**: Never trust a client-supplied `user_id`; unique constraint on every vote/through table; CI import-check even for dormant apps.
-
 ### [2026-08-24] generic: `GeometricForm` dead `required` + shared-`Meta` mutation + `longitude==0` dropped
 
 **Problem**: In `generic/views.py`, `GeometricForm.required` is `None` (falsy) but `latitude`/`longitude` are built in the parent class body with `required=required` while it is still `None`, so a subclass's `required=False` is never read. Subclasses configure by mutating the parent's shared `GeometricForm.Meta` (e.g. `GeometricForm.Meta.model = Station`; `Meta.widgets={"location": HiddenInput()}` in `incident` but commented out in `spotting`/`operation`), so whether `location` renders hidden depends on import order. `clean()` does `if latitude and longitude`, so a legitimate `longitude==0` (prime meridian) is silently dropped.
@@ -667,6 +662,7 @@
 
 Historical fixes with no live action; kept so the ground isn't re-covered. Full detail in git.
 
+- **2026-08-24** — `reporting`: the parked GraphQL drafts imported missing enums, took `user_id` and `reporter_id` from the client and had no permission classes. Replaced on 2026-12-05 (uncommitted) by the phase 1a contract, which derives the writer from the request. Votes stay unconstrained on purpose: an append-only log, limited by the fault services. **Never take a user ID from input.**
 - **2026-10-21** — `common`: media tasks re-enqueued themselves forever (`time.sleep(2)`, no cap) when their row was missing. Fixed 2026-12-05 (uncommitted): screening and convert are queued on commit and return on a missing row, and `add_width_height_to_media_task` uses `self.retry(countdown=2, max_retries=5)`. **A task that waits for a row needs an attempt cap and must never `sleep` inside a worker.**
 - **2026-10-21** — `common`: a photo on an anonymous spotting named its reporter. `events { medias { uploader { nickname shortId } } }` returned the uploader of each photo although `reporter` is `null` on the event (the upload task makes uploader and reporter the same user), logged out; `medias`, `media(id)`, `UserScalar.mediaCount` and sorting `medias` by `uploader` gave the same link. Decision F043: the photo stays visible and its uploader is `null` for everyone but the uploader and admins. Both types over `Media` (`MediaScalar`, `MediaType`) take their `uploader` from `uploader_field()` (a fail-silent `PermissionExtension` around `CanSeeUploader`), which asks `viewer_can_see_uploader`: `anonymous_uploader_from_media_loader` (media id to uploader id for media of an anonymous event, one query per request) then `viewer_is_owner_or_admin`. `uploader` is nullable in the schema; `mediaCount` leaves those photos out for other viewers; `MediaOrder` lost `uploader`. A first idea, hiding `EventScalar.medias` behind `self.is_anonymous`, would have crashed: the optimizer defers that column on `events` and the `addEvent` payload is a hand-built dataclass without it, so decide from a loader keyed on the id (`73b1006`). **Gate a relation on every type that exposes it; grep the schema for each type over the model, not for the one query that leaked.**
 - **2026-10-21** — `common`: `withMostEntries` raised `IndexError` for a viewer who can see no events, which since the profile gate nulled `publicUser` for every user whose spottings are all anonymous and for a new user's own `user { … }`. It is now nullable and returns `null` for no rows. The profile page also asks `spottingTrends(freeRange: true)`, which failed the same way on an empty range (`date - None`); `get_trends` now falls back to its default start. Pinned by `AnonymousSpottingsOnProfileTests.test_a_profile_with_only_anonymous_spottings_still_loads_for_strangers` and `test_get_user_data_query_profile_aggregates` (`0ebb6c7`).
