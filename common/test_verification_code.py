@@ -3,7 +3,9 @@
 from unittest.mock import patch
 
 from django.contrib.admin.sites import AdminSite
-from django.test import TestCase
+from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
+from django.test import RequestFactory, TestCase
 
 from common import models as common_models
 from common.admin import UserAdmin
@@ -103,3 +105,21 @@ class UserAdminUnlinkTelegramTests(TestCase):
             [None, None],
         )
         self.assertEqual(User.objects.get(id=kept.id).telegram_id, "3")
+
+    def test_action_is_only_offered_with_the_change_permission_on_users(self):
+        model_admin = UserAdmin(User, AdminSite())
+        staff = get_user_model().objects.create_user("unlink-staff", is_staff=True)
+
+        def offered(codename: str) -> bool:
+            staff.user_permissions.add(
+                Permission.objects.get(
+                    content_type__app_label="common", codename=codename
+                )
+            )
+            request = RequestFactory().get("/")
+            # Fetched again: Django caches a user's permissions on the instance.
+            request.user = get_user_model().objects.get(pk=staff.pk)
+            return "unlink_telegram" in model_admin.get_actions(request)
+
+        self.assertFalse(offered("view_user"))
+        self.assertTrue(offered("change_user"))

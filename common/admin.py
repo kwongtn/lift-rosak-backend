@@ -144,7 +144,7 @@ class UserAdmin(admin.ModelAdmin):
         count = queryset.filter(is_blocked=True).update(is_blocked=False)
         self.message_user(request, f"Unblocked {count} user(s).")
 
-    @admin.action(description="Unlink Telegram account")
+    @admin.action(description="Unlink Telegram account", permissions=["change"])
     def unlink_telegram(self, request, queryset) -> None:
         # NULL, not "": clearing the field in the form saves "", and the column is
         # unique, so a second user cleared that way fails to save.
