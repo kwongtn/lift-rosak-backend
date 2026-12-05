@@ -513,6 +513,9 @@ TELEGRAM_TLD = os.environ.get("TELEGRAM_TLD", None)
 # Empty: the webhook accepts unsigned requests (see telegram_provider.apps).
 TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
 TELEGRAM_ADMIN_CHAT_ID = os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "")
+# The moderators' group for station equipment alerts (reporting/services/alerts.py).
+# Not the admin chat, which gets raw error dumps. Empty: no alert is queued or sent.
+TELEGRAM_MODERATOR_CHAT_ID = os.environ.get("TELEGRAM_MODERATOR_CHAT_ID", "")
 TELEGRAM_CLEANUP_DAYS = int(os.environ.get("TELEGRAM_CLEANUP_DAYS", "30"))
 TELEGRAM_HTTPX_TIMEOUT = float(os.environ.get("TELEGRAM_HTTPX_TIMEOUT", "30"))
 

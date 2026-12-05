@@ -1,7 +1,36 @@
+import logging
+import uuid
+
+from asgiref.sync import async_to_sync
+from django.conf import settings
+from django.core.cache import cache
 from django.db import OperationalError
 
-from reporting.services import faults
+from reporting.services import alerts, faults
+from reporting.services.alerts import AlertTrigger
 from rosak.celery import app as celery_app
+
+logger = logging.getLogger(__name__)
+
+# One message per issue (per added unit) and trigger, even when a close is undone
+# and made again or a review flag turns off and on.
+ALERT_SENT_SECONDS = 30 * 24 * 60 * 60
+# "It works now" on a team-marked unit: one message per unit a day, however many
+# riders say it.
+TEAM_CLAIM_SECONDS = 24 * 60 * 60
+# Telegram takes about 20 messages a minute in one group; a burst waits its turn in
+# the worker and every message reads the state when it is sent.
+# shortcut: Celery limits per task and worker node, not across nodes; with several
+# worker nodes, divide the rate between them or move the limit into the cache.
+ALERT_RATE_LIMIT = "15/m"
+ALERT_TASK_OPTIONS = {
+    "bind": True,
+    "autoretry_for": (OperationalError,),
+    "max_retries": 3,
+    "retry_backoff": True,
+    "retry_backoff_max": 600,
+    "rate_limit": ALERT_RATE_LIMIT,
+}
 
 
 @celery_app.task(
@@ -17,3 +46,86 @@ def sweep_asset_issues(self) -> int:
     Idempotent; closes nothing while `ASSET_FAULTS` is off. A dropped database
     connection is retried at most 3 times. Returns how many issues it closed."""
     return faults.sweep()
+
+
+@celery_app.task(name="reporting.tasks.send_moderator_alert", **ALERT_TASK_OPTIONS)
+def send_moderator_alert(
+    self,
+    trigger: str,
+    asset_id: int,
+    issue_id: str | None,
+    entry_id: str | None,
+) -> bool:
+    """Send one moderator alert (`reporting.services.alerts`), reading the state as it
+    is now. Sends nothing when the chat is unset, nothing is left to say, or this
+    alert went out already. A dropped database connection before the send is retried
+    at most 3 times; the send itself is never retried here (`send_message` retries
+    and dead-letters). Returns whether a message went out."""
+    chat_id = settings.TELEGRAM_MODERATOR_CHAT_ID
+    if not chat_id:
+        return False
+    text = alerts.alert_text(
+        AlertTrigger(trigger),
+        asset_id=asset_id,
+        issue_id=uuid.UUID(issue_id) if issue_id else None,
+        entry_id=entry_id,
+    )
+    if text is None:
+        return False
+    if trigger == AlertTrigger.TEAM_MARK_CLAIM:
+        first = _first_time(f"asset-alert:{trigger}:{asset_id}", TEAM_CLAIM_SECONDS)
+    else:
+        first = _first_time(f"asset-alert:{trigger}:{issue_id or asset_id}")
+    return first and _send(chat_id, text, f"{trigger} for asset {asset_id}")
+
+
+@celery_app.task(name="reporting.tasks.send_quiet_close_summary", **ALERT_TASK_OPTIONS)
+def send_quiet_close_summary(self, issue_ids: list[str]) -> bool:
+    """The sweep's one message for the lift issues it closed by the 72-hour rule,
+    those still closed that way and not announced yet. Retries and sends like
+    `send_moderator_alert`. Returns whether a message went out."""
+    chat_id = settings.TELEGRAM_MODERATOR_CHAT_ID
+    if not chat_id:
+        return False
+    trigger = AlertTrigger.LIFT_CLOSED_NO_OBJECTION
+    issues = [
+        issue
+        for issue in alerts.quietly_closed_lift_issues(
+            [uuid.UUID(pk) for pk in issue_ids]
+        )
+        if _first_time(f"asset-alert:{trigger}:{issue.pk}")
+    ]
+    if not issues:
+        return False
+    return _send(chat_id, alerts.summary_text(issues), "summary of 72-hour closes")
+
+
+def _send(chat_id: str, text: str, what: str) -> bool:
+    from telegram import LinkPreviewOptions
+
+    from telegram_provider.utils import send_message  # reporting -> telegram_provider
+
+    try:
+        sent = async_to_sync(send_message)(
+            chat_id,
+            text,
+            parse_mode="HTML",
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except Exception as exc:  # boundary: its text can hold the bot token
+        logger.error("Moderator alert %s failed: %s", what, type(exc).__name__)
+        return False
+    if sent is None:
+        logger.warning("Moderator alert %s was dead-lettered", what)
+        return False
+    return True
+
+
+def _first_time(key: str, seconds: int = ALERT_SENT_SECONDS) -> bool:
+    """Claim `key` (an atomic `cache.add`). If the cache fails, send anyway: a rare
+    second message beats a lost one. Local `DEBUG` (`DummyCache`) never dedupes."""
+    try:
+        return cache.add(key, True, seconds)
+    except Exception as exc:  # boundary: the cache error may name its URL
+        logger.warning("Moderator alert dedupe unavailable: %s", type(exc).__name__)
+        return True

@@ -486,20 +486,25 @@ def _system_row(issue: Issue, kind: ReportType, at: datetime) -> Report:
     )
 
 
-def _apply_due_close(asset_id: int, flag_on: bool, now: datetime) -> bool:
+def _apply_due_close(
+    asset_id: int, flag_on: bool, now: datetime, *, alert: bool = False
+) -> uuid.UUID | None:
     """Step 4 (and the sweep): close the unit's open issue if its 72-hour close is
-    due, dated when it fell due. Closes nothing while the flag is off. The asset
-    lock must be held; the issue is re-read and re-evaluated here."""
+    due, dated when it fell due; returns its ID. Closes nothing while the flag is
+    off. The asset lock must be held; the issue is re-read and re-evaluated here.
+    `alert`: a rider's write tells the moderators (the task keeps lifts only)."""
     issue = _open_issue(asset_id) if flag_on else None
     if issue is None:
-        return False
+        return None
     ev = lifecycle.evaluate(load_entries([issue.pk])[issue.pk])
     due = lifecycle.auto_close_due(ev)
     if due is None or due > now:
-        return False
+        return None
     _system_row(issue, ReportType.AUTO_RESOLVE, due)
     _recompute(issue, now)
-    return True
+    if alert:
+        _on_commit(AlertTrigger.LIFT_CLOSED_NO_OBJECTION, asset_id, issue.pk)
+    return issue.pk
 
 
 def _refresh_hidden(asset_id: int) -> None:
@@ -660,6 +665,23 @@ def _new_entry(
     )
 
 
+def would_be_repeat(
+    user_id: int,
+    *,
+    first_seen: datetime,
+    moderator: bool,
+    kind: EntryKind,
+    entries: Sequence[Entry],
+    now: datetime,
+) -> bool:
+    """Whether a claim (`BROKEN` or `WORKING`, naming no problem) this user sent now
+    on the open issue whose live entries are `entries` would be ignored as a repeat
+    (`ALREADY_SENT`). Read-only, for the API's `viewerCanSay…`: the same facts the
+    write stores, so the two never disagree. `first_seen` is `User.created`."""
+    who = _Who(user_id, ReportSource.WEB, moderator, first_seen, True)
+    return lifecycle.is_repeat(entries, _new_entry(who, kind, entries, now))
+
+
 def _write_claim(
     who: _Who,
     issue: Issue,
@@ -722,7 +744,7 @@ def _report_broken(
     now: datetime,
 ) -> FaultResult:
     """Steps 4 to 11 of a "broken" on a unit whose lock is held."""
-    _apply_due_close(asset.pk, who.flag_on, now)
+    _apply_due_close(asset.pk, who.flag_on, now, alert=True)
     if (
         issue_id is not None
         and not Issue.objects.filter(pk=issue_id, asset_id=asset.pk).exists()
@@ -871,7 +893,7 @@ def report_working(
         asset = _visible_unit(asset_id)
         if asset is None:
             return FaultResult(error=ERR.UNIT_GONE)
-        _apply_due_close(asset.pk, who.flag_on, now)
+        _apply_due_close(asset.pk, who.flag_on, now, alert=True)
         issue = _open_issue(asset.pk)
         if issue_id is not None and (issue is None or issue.pk != issue_id):
             return _changed(asset_id=asset.pk)
@@ -990,7 +1012,7 @@ def retract(
         if issue_id is None:  # a team claim (or an old row)
             model.all_objects.filter(pk=pk).update(is_removed=True)
             return result
-        _apply_due_close(asset_id, who.flag_on, now)
+        _apply_due_close(asset_id, who.flag_on, now, alert=True)
         open_issue = _open_issue(asset_id)
         were_open = {open_issue.pk} if open_issue else set()
         point = transaction.savepoint()
@@ -1436,7 +1458,8 @@ def _report_new_unit(
 def sweep(now: datetime | None = None) -> int:
     """Close every quiet one-report issue whose 72-hour close is due, one issue per
     transaction under its asset lock, re-read and re-evaluated before writing.
-    Idempotent. Closes nothing while the flag is off. Returns how many it closed."""
+    Idempotent. Closes nothing while the flag is off. Returns how many it closed;
+    the moderators get one summary of the lifts among them."""
     now = _now(now)
     due = Issue.objects.filter(
         severity=IssueSeverity.BLOCKS_USE,
@@ -1444,9 +1467,14 @@ def sweep(now: datetime | None = None) -> int:
         confirmed_at__isnull=True,
         first_working_at__lte=now - timedelta(hours=lifecycle.QUIET_CLOSE_HOURS),
     ).values_list("asset_id", flat=True)
-    closed = 0
+    closed: list[uuid.UUID] = []
     for asset_id in list(due):
         with transaction.atomic():
             _lock(LOCK_ASSET, asset_id)
-            closed += _apply_due_close(asset_id, assets_enabled(), now)
-    return closed
+            if issue_id := _apply_due_close(asset_id, assets_enabled(), now):
+                closed.append(issue_id)
+    if closed:
+        transaction.on_commit(
+            lambda: alerts.queue_quiet_close_summary(closed), robust=True
+        )
+    return len(closed)
