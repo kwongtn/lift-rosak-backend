@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -7,7 +7,9 @@ from django.contrib.admin import helpers
 from django.db.models import Model, QuerySet
 from django.http import HttpRequest
 from django.template.response import TemplateResponse
+from django.urls import reverse
 from django.utils import timezone
+from django.utils.html import format_html
 
 from reporting.enums import OPEN_ISSUE_STATES, DismissReason, ReportType
 from reporting.models import (
@@ -25,6 +27,33 @@ from reporting.services.faults import Writer
 
 def _count(n: int, noun: str) -> str:
     return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+
+def _account_column(field: str, label: str) -> Callable[[Any, Any], Any]:
+    """The account a row names in `field`, linked as Django links a read-only foreign
+    key; "Deleted account" once unlinked, "-" for system and admin rows."""
+
+    @admin.display(description=label, ordering=field)
+    def column(self: Any, obj: Any) -> Any:
+        if obj.unlinked_key:
+            return "Deleted account"
+        user = getattr(obj, field)
+        if user is None:
+            return "-"
+        url = reverse("admin:common_user_change", args=[user.pk])
+        return format_html('<a href="{}">{}</a>', url, user)
+
+    return column
+
+
+class AccountFieldsMixin:
+    """The change page shows `account_field` through its `<field>_account` column."""
+
+    account_field = "user"
+
+    def get_fields(self, request: HttpRequest, obj: Any = None) -> list[str]:
+        fields = super().get_fields(request, obj)  # type: ignore[misc]
+        return [f"{f}_account" if f == self.account_field else f for f in fields]
 
 
 def _confirmation_context(
@@ -85,7 +114,7 @@ class ResolutionStackedInline(LockedAdminMixin, admin.StackedInline):
 VOTE_INLINE_FIELDS = [
     "occurred_at",
     "is_upvote",
-    "user",
+    "user_account",
     "source",
     "problem",
     "from_moderator",
@@ -98,13 +127,17 @@ VOTE_INLINE_FIELDS = [
 class VoteStackedInline(LockedAdminMixin, admin.StackedInline):
     model = Vote
     fields = VOTE_INLINE_FIELDS
+    readonly_fields = ["user_account"]
     ordering = ["occurred_at", "created", "id"]
+    user_account = _account_column("user", "User")
 
 
 class VoteTabularInline(LockedAdminMixin, admin.TabularInline):
     model = Vote
     fields = VOTE_INLINE_FIELDS
+    readonly_fields = ["user_account"]
     ordering = ["occurred_at", "created", "id"]
+    user_account = _account_column("user", "User")
 
 
 class ReportResolutionStackedInline(LockedAdminMixin, admin.StackedInline):
@@ -145,7 +178,8 @@ class RetractAllMixin(ModerationPermissions):
         if not user_ids:
             self.message_user(  # type: ignore[attr-defined]
                 request,
-                "No account wrote the selected rows (system or admin rows).",
+                "No account to block: the selected rows are system or admin rows, "
+                "or a deleted account's.",
                 messages.WARNING,
             )
             return None
@@ -243,11 +277,15 @@ class ReportToReviewFilter(admin.SimpleListFilter):
         return queryset
 
 
-class ReportAdmin(RetractAllMixin, LockedAdminMixin, admin.ModelAdmin):
+class ReportAdmin(
+    AccountFieldsMixin, RetractAllMixin, LockedAdminMixin, admin.ModelAdmin
+):
     inlines = [
         ReportMediaStackedInline,
         VoteStackedInline,
     ]
+    account_field = "reporter"
+    reporter_account = _account_column("reporter", "Reporter")
     actions = ["mark_team_claims_seen", "retract_all_and_block"]
     list_display = [
         "id",
@@ -257,7 +295,7 @@ class ReportAdmin(RetractAllMixin, LockedAdminMixin, admin.ModelAdmin):
         "issue",
         "problem",
         "source",
-        "reporter",
+        "reporter_account",
         "from_moderator",
         "is_removed",
     ]
@@ -294,24 +332,28 @@ class ReportAdmin(RetractAllMixin, LockedAdminMixin, admin.ModelAdmin):
             )
 
 
-class ResolutionAdmin(LockedAdminMixin, admin.ModelAdmin):
+class ResolutionAdmin(AccountFieldsMixin, LockedAdminMixin, admin.ModelAdmin):
     inlines = [
         ReportResolutionStackedInline,
     ]
-    list_display = ["id", "created", "issue", "kind", "user", "is_removed"]
+    user_account = _account_column("user", "User")
+    list_display = ["id", "created", "issue", "kind", "user_account", "is_removed"]
     list_filter = ["kind", "is_removed"]
     list_select_related = ["issue", "user"]
     ordering = ["-created"]
 
 
-class VoteAdmin(RetractAllMixin, LockedAdminMixin, admin.ModelAdmin):
+class VoteAdmin(
+    AccountFieldsMixin, RetractAllMixin, LockedAdminMixin, admin.ModelAdmin
+):
+    user_account = _account_column("user", "User")
     actions = ["retract_all_and_block"]
     list_display = [
         "id",
         "occurred_at",
         "is_upvote",
         "report",
-        "user",
+        "user_account",
         "source",
         "from_moderator",
         "from_new_account",

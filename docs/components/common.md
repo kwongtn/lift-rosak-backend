@@ -66,7 +66,7 @@
   | `incident` | `CalendarIncidentMedia` and others FK `common.Media`; imports `MediaScalar` |
   | `operation` | 4 FKs to `common.Media`; imports `get_trends` and `get_default_start_time` |
   | `mlptf` | `Badge.users` M2M through `mlptf.UserBadge`; `common.admin` imports `mlptf.admin.UserBadgeStackedInline` (mutual) |
-  | `reporting` | FK → `common.User` (reporter, resolver) |
+  | `reporting` | FK → `common.User` (reporter, voter, resolver; `SET_NULL`); its `pre_delete` receiver unlinks a deleted account's rows |
   | `chartography` | FK → `common.User` (`Snapshot.triggered_by`); imports `GenericMutationReturn` |
   | `telegram_provider` | imports `User`, `UserVerificationCode`, `TemporaryMedia`; the consumer of `request_verification_code` |
   | `rosak` (project) | `context.py` builds GraphQL context from `FirebaseUser` and `CommonContextLoaders`; `urls.py` mounts `GenericUpload`; `schema.py` mixes in `CommonScalars` and `CommonMutations` |
@@ -105,6 +105,7 @@
 - **`FeatureFlag` plus `should_upload_media()`**: a DB-backed, admin-toggleable kill switch (`list_editable = ["enabled"]`). Adding a `FeatureFlagType` member is the sanctioned way to gate new runtime behaviour.
 - **`ClearanceType` / `Clearance`**: an extensible capability model, separate from Django permissions. New clearances need no join-table migration.
 - **`TemporaryMediaType`**: documented naming convention `<app>_<model>`. A new destination needs a member, a branch in `GenericUpload`, and branches in `convert_temporary_media_to_media_task` (the Discord embed title) and `tasks._publish` (the link). Those branches are the coupling a registry or strategy dict would remove.
+- **Deleting a `User`** (staff only: Django admin or the shell) is refused while the account has uploads or jejak transactions (`Media.uploader`, `TemporaryMedia.uploader`, `UserJejakTransaction.user` are `PROTECT`). Its equipment reports, votes and resolutions stay, unlinked (`reporting/signals.py`).
 - **`User.is_blocked`** (default `False`, with a database default): stops every equipment write of the account (`reporting/services/faults.py` answers `BLOCKED`, moderators included). `UserAdmin` lists and filters it and shows it read-only: the reporting admin's "Retract all by these accounts and block them…" sets it (under the fault services' locks) and `UserAdmin`'s "Unblock" clears it.
 - **`UserAdmin` actions**: "Unlink Telegram account" sets `telegram_id` to NULL. Clearing the field in the form stores `""`, and the column is unique, so a second user cleared that way fails to save. "Unblock" clears `is_blocked`; entries retracted with the block stay retracted. Both actions need the change permission on users.
 - **`MediaAdmin`**: shows `hidden_at` in the list and the form and filters on it (empty or not). Clearing it in the form is the undo of a hide; a photo unhidden that way is linked to nothing, so its uploader stays hidden from strangers. Setting it hides a photo from every public path.

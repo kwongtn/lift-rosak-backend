@@ -2,7 +2,8 @@
 of queries however many units or issues are asked for.
 
 - `load_entries(issue_ids)`: each issue's live log as `lifecycle.Entry` values (two
-  queries). Feed it to `lifecycle.evaluate`, `tally`, `side` and `is_repeat`.
+  queries). Feed it to `lifecycle.evaluate`, `tally`, `side` and `is_repeat`. Its
+  `user_id` is the writer's ID, or a deleted account's `unlinked_key`.
 - `status_issues(asset_ids, now)`: what `lifecycle.unit_status` needs per unit (one
   query); `unit_codes(assets, now)` gives each unit its code (the same query).
 - `station_banner(assets, codes)`: the lift banner, step-free units only (no query).
@@ -59,7 +60,7 @@ def load_entries(issue_ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, list[Entry]]
     out: dict[uuid.UUID, list[Entry]] = {pk: [] for pk in ids}
     reports = Report.available_objects.filter(issue_id__in=ids).values(
         "id", "issue_id", "type", "occurred_at", "created", "reporter_id",
-        "dismiss_reason", *_FACTS,
+        "unlinked_key", "dismiss_reason", *_FACTS,
     )  # fmt: skip
     for row in reports:
         kind = REPORT_KINDS.get(row["type"])
@@ -71,14 +72,14 @@ def load_entries(issue_ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, list[Entry]]
                 at=row["occurred_at"],
                 created=row["created"],
                 kind=kind,
-                user_id=row["reporter_id"],
+                user_id=row["reporter_id"] or row["unlinked_key"],
                 dismiss_reason=row["dismiss_reason"],
                 **{name: row[name] for name in _FACTS},
             )
         )
     votes = Vote.available_objects.filter(report__issue_id__in=ids).values(
         "id", "report__issue_id", "is_upvote", "occurred_at", "created", "user_id",
-        *_FACTS,
+        "unlinked_key", *_FACTS,
     )  # fmt: skip
     for row in votes:
         out[row["report__issue_id"]].append(
@@ -87,7 +88,7 @@ def load_entries(issue_ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, list[Entry]]
                 at=row["occurred_at"],
                 created=row["created"],
                 kind=EntryKind.BROKEN if row["is_upvote"] else EntryKind.WORKING,
-                user_id=row["user_id"],
+                user_id=row["user_id"] or row["unlinked_key"],
                 **{name: row[name] for name in _FACTS},
             )
         )

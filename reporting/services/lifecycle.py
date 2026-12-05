@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Protocol
+from uuid import UUID
 
 # Thresholds, equal to product spec 8.7 and served through `assetRules`. Starting
 # values, not from a standard.
@@ -51,6 +52,10 @@ FLAG_ACCOUNTS_TO_HIDE = 2
 
 # the escalator problem code in `operation.asset_classes`
 STOPPED = "STOPPED"
+
+# Whoever wrote a claim, only ever compared: an account's ID, or the random key that
+# stands in for a deleted account.
+RiderId = int | UUID
 
 
 class EntryKind(StrEnum):
@@ -121,17 +126,18 @@ class Entry:
 
     `id` is opaque and unique across both tables. `at` is `occurred_at`; `created`
     (when the row was written), then `id`, order entries that share it. `user_id` is
-    None only for system and Django-admin rows. The `from_*` and `is_dispute` facts
-    are snapshots taken at write time; `is_dispute` marks a "broken" sent while the
-    issue was FIX_REPORTED. `problem` is blank when the claim names none (lift votes).
-    A DISMISS row carries its `dismiss_reason`, INVALID or DUPLICATE.
+    None only for system and Django-admin rows (a deleted account's rows carry its
+    key). The `from_*` and `is_dispute` facts are snapshots taken at write time;
+    `is_dispute` marks a "broken" sent while the issue was FIX_REPORTED. `problem` is
+    blank when the claim names none (lift votes). A DISMISS row carries its
+    `dismiss_reason`, INVALID or DUPLICATE.
     """
 
     id: str
     at: datetime
     created: datetime
     kind: EntryKind
-    user_id: int | None = None
+    user_id: RiderId | None = None
     from_moderator: bool = False
     from_new_account: bool = False
     is_dispute: bool = False
@@ -163,7 +169,7 @@ class Phase:
     ended_at: datetime | None = None
     broken_count: int = 0
     works_count: int = 0
-    riders: set[int] = field(default_factory=set)
+    riders: set[RiderId] = field(default_factory=set)
 
     @property
     def rider_count(self) -> int:
@@ -194,11 +200,11 @@ class Evaluation:
     first_working_at: datetime | None = None
     closed_at: datetime | None = None
     held_at: datetime | None = None
-    riders: set[int] = field(default_factory=set)
+    riders: set[RiderId] = field(default_factory=set)
     broken_report_count: int = 0
     phases: list[Phase] = field(default_factory=list)
-    said: dict[int, EntryKind] = field(default_factory=dict)
-    counted: set[int] = field(default_factory=set)
+    said: dict[RiderId, EntryKind] = field(default_factory=dict)
+    counted: set[RiderId] = field(default_factory=set)
 
     @property
     def rider_count(self) -> int:
@@ -213,7 +219,7 @@ def _order(entry: Entry) -> tuple[datetime, datetime, str]:
     return entry.at, entry.created, entry.id
 
 
-def _rider(entry: Entry) -> int | None:
+def _rider(entry: Entry) -> RiderId | None:
     """The rider a claim counts for; None for moderators and system rows."""
     return None if entry.from_moderator else entry.user_id
 
@@ -232,7 +238,7 @@ def _reopen(ev: Evaluation, closed_at: datetime) -> None:
     ev.resolution = ev.closed_at = None
 
 
-def _apply_broken(ev: Evaluation, brokers: set[int | None], entry: Entry) -> None:
+def _apply_broken(ev: Evaluation, brokers: set[RiderId | None], entry: Entry) -> None:
     ev.problem = entry.problem or ev.problem
     brokers.add(entry.user_id)
     rider = _rider(entry)
@@ -260,7 +266,7 @@ def _apply_hold(ev: Evaluation, entry: Entry) -> None:
     ev.state = IssueState.CONFIRMED if ev.confirmed_at else IssueState.REPORTED
 
 
-def _apply_working(ev: Evaluation, brokers: set[int | None], entry: Entry) -> None:
+def _apply_working(ev: Evaluation, brokers: set[RiderId | None], entry: Entry) -> None:
     rider = _rider(entry)
     if rider is not None and entry.from_new_account and brokers != {rider}:
         return  # too new to clear another rider's report: shown, changes nothing
@@ -307,7 +313,7 @@ def evaluate(entries: Iterable[Entry]) -> Evaluation:
     """
     ev = Evaluation()
     # everyone who said "broken", moderators included
-    brokers: set[int | None] = set()
+    brokers: set[RiderId | None] = set()
     broken_ids: list[str] = []
     for entry in sorted(entries, key=_order):
         if ev.opened_at is None:
@@ -343,7 +349,7 @@ def evaluate(entries: Iterable[Entry]) -> Evaluation:
     return ev
 
 
-def side(ev: Evaluation, user_id: int) -> EntryKind | None:
+def side(ev: Evaluation, user_id: RiderId) -> EntryKind | None:
     """The vote button a rider is counted on (`mySide`); None if they never voted or
     their claim no longer counts."""
     if ev.said.get(user_id) is EntryKind.BROKEN:

@@ -16,14 +16,17 @@ follow the order the locks were granted (a "works" that committed while retract 
 waited stays older than its hold row).
 
 The log is append-only: rows are added or retracted (`is_removed`), never rewritten,
-except that combining and merging move reports to another issue or unit. Hold rows
-(`HOLD`) and automatic closes (`AUTO_RESOLVE`) are `source=SYSTEM` reports with no
-reporter; Django admin rows have no reporter, `from_moderator` and `source=ADMIN`.
+except that combining and merging move reports to another issue or unit, and deleting
+an account unlinks its rows. Hold rows (`HOLD`) and automatic closes (`AUTO_RESOLVE`)
+are `source=SYSTEM` reports with no reporter; Django admin rows have no reporter,
+`from_moderator` and `source=ADMIN`. A deleted account's rows have no user either,
+and alone carry `unlinked_key` (`unlink_account`).
 """
 
 import hashlib
 import re
 import uuid
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -35,7 +38,7 @@ from cachalot.api import cachalot_disabled
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Min, Q
+from django.db.models import Min, Model, Q
 from django.utils import timezone
 
 from operation.asset_classes import REGISTRY
@@ -1211,6 +1214,66 @@ def merge_units(
             asset_id=target.pk,
             issue_id=kept.pk if kept else None,
         )
+
+
+# -- a deleted account -----------------------------------------------------------------
+
+
+def _account_rows(
+    user_id: int,
+) -> list[tuple[type[Model], uuid.UUID | int, int | None, int | None]]:
+    """(model, row ID, unit ID, station ID) of every report, vote and resolution that
+    names the account, removed ones included."""
+    out: list[tuple[type[Model], uuid.UUID | int, int | None, int | None]] = []
+    for model, mine, unit in (
+        (Report, Q(reporter_id=user_id), "asset"),
+        (Vote, Q(user_id=user_id), "report__asset"),
+        (Resolution, Q(user_id=user_id), "issue__asset"),
+    ):
+        rows = model.all_objects.filter(mine).values_list(
+            "pk", f"{unit}_id", f"{unit}__station_id"
+        )
+        out += [(model, *row) for row in rows]
+    return out
+
+
+@_fresh_reads
+def unlink_account(user_id: int) -> None:
+    """Runs inside an account's delete (`reporting.signals`): gives every row naming
+    it an `unlinked_key`, and the delete's `SET_NULL` then empties the user. The
+    rules take the key for the rider, so no count or state changes and nothing is
+    recomputed; only the key is written (`modified` stays).
+
+    A key is random and shared by the account's rows at one station: the rules only
+    join rows of one station (an issue is one unit's, and units merge within their
+    station). A row with no unit gets its own."""
+    # shortcut: a delete of many accounts locks them one after another and holds every
+    # lock to its commit, so a write by a later one can deadlock with it (Postgres
+    # aborts one of the two: try again) and a few thousand at once could fill the
+    # lock table (each takes a lock, with rows or without). Reads take no lock: one straddling the commit can count the account
+    # twice in that answer (nothing stored). A unit moved to another station in admin,
+    # then merged there, could count a deleted account twice. Revisit if a job deletes
+    # accounts in bulk, or units change station.
+    with transaction.atomic():
+        _lock(LOCK_USER, user_id)  # waits for the account's write in flight
+        # Its units too: someone else's write must not read a log with the account
+        # half unlinked, or one rider would count as two.
+        locked: set[int] = set()
+        while True:
+            rows = _account_rows(user_id)
+            units = {unit for _, _, unit, _ in rows if unit is not None} - locked
+            if not units:
+                break
+            for unit in sorted(units):
+                _lock(LOCK_ASSET, unit)
+            locked |= units  # then read again: a merge may have moved rows
+        keys: defaultdict[int, uuid.UUID] = defaultdict(uuid.uuid4)
+        same_key: defaultdict[tuple[type[Model], uuid.UUID], list] = defaultdict(list)
+        for model, pk, _, station in rows:
+            key = uuid.uuid4() if station is None else keys[station]
+            same_key[model, key].append(pk)
+        for (model, key), pks in same_key.items():
+            model.all_objects.filter(pk__in=pks).update(unlinked_key=key)
 
 
 # -- moderation ------------------------------------------------------------------------

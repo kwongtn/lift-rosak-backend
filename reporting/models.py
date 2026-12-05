@@ -25,6 +25,10 @@ PROBLEM_MAX_LENGTH = 32
 # `available_objects`; `objects` is deprecated by django-model-utils and admin,
 # replay checks and limits use `all_objects`. New NOT NULL columns carry
 # db_default, so a pod still on the old code can insert during a rollout.
+#
+# Deleting an account unlinks its reports, votes and resolutions: the user becomes
+# null and `unlinked_key` stands in for it (`faults.unlink_account`, from
+# `reporting.signals`).
 
 
 class Issue(TimeStampedModel, UUIDModel):
@@ -103,13 +107,17 @@ class Report(TimeStampedModel, UUIDModel, SoftDeletableModel):
         blank=True,
         default=None,
     )
-    # Null only for system and Django-admin rows.
+    # Null for system and Django-admin rows, and for a deleted account's rows, which
+    # alone carry `unlinked_key`.
     reporter = models.ForeignKey(
         to="common.User",
-        on_delete=models.PROTECT,
+        on_delete=models.SET_NULL,
         null=True,
         blank=True,
     )
+    # The rules' stand-in for a deleted account: random, one per account and station.
+    # Never shown or served.
+    unlinked_key = models.UUIDField(null=True, blank=True, default=None, editable=False)
     # The public note (1b); at most 280, enforced by the service.
     description = models.TextField(default="")
     type = models.TextField(choices=ReportType.choices)
@@ -163,6 +171,13 @@ class Report(TimeStampedModel, UUIDModel, SoftDeletableModel):
                 condition=models.Q(client_key__isnull=False),
                 name="%(app_label)s_%(class)s_unique_reporter_client_key",
             ),
+            # A rider's row left with neither would read as automatic.
+            models.CheckConstraint(
+                condition=models.Q(reporter__isnull=False)
+                | models.Q(unlinked_key__isnull=False)
+                | models.Q(source__in=[ReportSource.SYSTEM, ReportSource.ADMIN]),
+                name="%(app_label)s_%(class)s_reporter_or_unlinked",
+            ),
         ]
 
 
@@ -201,12 +216,14 @@ class Resolution(TimeStampedModel, UUIDModel, SoftDeletableModel):
         blank=True,
         default=None,
     )
+    # The rules write none; rows from before name one, until the account is deleted.
     user = models.ForeignKey(
         to="common.User",
-        on_delete=models.PROTECT,
+        on_delete=models.SET_NULL,
         null=True,
         blank=True,
     )
+    unlinked_key = models.UUIDField(null=True, blank=True, default=None, editable=False)
     notes = models.TextField(default="")  # unused by the fault rules
 
     class Meta:
@@ -243,10 +260,14 @@ class Vote(TimeStampedModel, SoftDeletableModel):
         to="reporting.Report",
         on_delete=models.PROTECT,
     )
+    # Null only for a deleted account's votes, which carry `unlinked_key`.
     user = models.ForeignKey(
         to="common.User",
-        on_delete=models.PROTECT,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
     )
+    unlinked_key = models.UUIDField(null=True, blank=True, default=None, editable=False)
     is_upvote = models.BooleanField()
     # SoftDeletableModel's column, with a database default for the rollout.
     is_removed = models.BooleanField(default=False, db_default=False)
@@ -272,6 +293,11 @@ class Vote(TimeStampedModel, SoftDeletableModel):
                 fields=["user", "client_key"],
                 condition=models.Q(client_key__isnull=False),
                 name="%(app_label)s_%(class)s_unique_user_client_key",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(user__isnull=False)
+                | models.Q(unlinked_key__isnull=False),
+                name="%(app_label)s_%(class)s_user_or_unlinked",
             ),
         ]
         indexes = [

@@ -10,6 +10,13 @@
 
 ## Traps
 
+### [2026-12-06] reporting: a null reporter is no longer proof of an automatic row
+
+**Problem**: Equipment reports, votes and resolutions `PROTECT`ed their account, so an account that had ever reported could not be deleted. Just emptying the user would not do: a rider's claim with no writer reads as invalid, and treating all of them as one unknown rider would change "confirmed" and the tallies.
+**Root Cause**: Rider identity was the user foreign key itself.
+**Fix**: `SET_NULL` plus a random `unlinked_key` per account and station, set by a `pre_delete` receiver (`reporting/signals.py`, `faults.unlink_account`, migration `reporting/0006`); `board.load_entries` reads the key as the rider. The delete locks the account and then its units, because `load_entries` reads reports and votes in two queries and a write reading across the delete's commit would count one person twice. Check constraints refuse a rider's row left with neither. Tests: `reporting/test_unlink_account.py`.
+**Prevention**: Wherever rows are compared by rider or called automatic, read `user_id or unlinked_key` (`reporter_id or unlinked_key`), never the foreign key alone. Delete no account until the app and every Celery worker run this code, and roll nothing back past `0006` once one has been deleted: older code cannot read its rows (reversing the migration is refused then).
+
 ### [2026-12-06] sentry: a local backend forwarded browser events to the real project
 
 **Problem**: `/sentry/` forwarded every envelope it was given. A production web build made with `BACKEND_URL=localhost` tunnels there, so local test events reached the Sentry project although the backend's own SDK is off under `DEBUG`.
