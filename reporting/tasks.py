@@ -13,9 +13,10 @@ from rosak.celery import app as celery_app
 
 logger = logging.getLogger(__name__)
 
-# One message per issue (per added unit) and trigger, even when a close is undone
-# and made again or a review flag turns off and on (a review flag: per moderator
-# review). A send that fails gives its key back.
+# One message per issue and trigger (an added unit: per issue its adding opened, so
+# a unit shown again is news again), even when a close is undone and made again or
+# a review flag turns off and on (a review flag: per moderator review). A send that
+# fails gives its key back.
 ALERT_SENT_SECONDS = 30 * 24 * 60 * 60
 # "It works now" on a team-marked unit: one message per unit a day, however many
 # riders say it.

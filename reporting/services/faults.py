@@ -527,7 +527,9 @@ def _apply_due_close(
 
 def _refresh_hidden(asset_id: int) -> None:
     """Hide an unverified rider unit with no issue other than dismissed ones and no
-    team mark; show it otherwise. `.update()`: no history row per rider write."""
+    team mark; show a hidden unit once an issue is open on it. So a unit a moderator
+    hid (`set_unit_hidden`: closed issues, or an imported unit) stays hidden through
+    later writes. `.update()`: no history row per rider write."""
     unit = (
         Asset.objects.filter(pk=asset_id)
         .values("source", "is_verified", "status", "is_hidden")
@@ -535,14 +537,16 @@ def _refresh_hidden(asset_id: int) -> None:
     )
     if unit is None:
         return
-    hide = (
-        unit["source"] == AssetSource.RIDER
-        and not unit["is_verified"]
-        and unit["status"] != AssetStatus.UNDER_MAINTENANCE
-        and not Issue.objects.filter(asset_id=asset_id)
-        .exclude(state=IssueState.DISMISSED)
-        .exists()
-    )
+    issues = Issue.objects.filter(asset_id=asset_id)
+    if unit["is_hidden"]:
+        hide = not issues.filter(state__in=OPEN_ISSUE_STATES).exists()
+    else:
+        hide = (
+            unit["source"] == AssetSource.RIDER
+            and not unit["is_verified"]
+            and unit["status"] != AssetStatus.UNDER_MAINTENANCE
+            and not issues.exclude(state=IssueState.DISMISSED).exists()
+        )
     if hide != unit["is_hidden"]:
         Asset.objects.filter(pk=asset_id).update(is_hidden=hide)
 
@@ -1303,6 +1307,46 @@ def verify_unit(asset_id: int, *, now: datetime | None = None) -> FaultResult:
         return FaultResult(outcome=OUT.RECORDED, asset_id=asset_id)
 
 
+@_fresh_reads
+def set_unit_hidden(asset_id: int, hidden: bool) -> FaultResult:
+    """Django admin's "Hide unit" and "Show again" (build notes 12: a rollback hides
+    unverified units). Hides only an unverified rider or imported unit with no team
+    mark and, while the flag is on, no open issue; it then stays hidden until a
+    moderator shows, verifies or marks it, or a rider adds the same unit again.
+    Shows any hidden unit. Saved with history. Nothing to do raises
+    `FaultInputError` with the reason; a deleted unit answers `UNIT_GONE`."""
+    with transaction.atomic():
+        _lock(LOCK_ASSET, asset_id)
+        unit = Asset.objects.filter(pk=asset_id).first()
+        if unit is None:
+            return FaultResult(error=ERR.UNIT_GONE)
+        if unit.is_hidden == hidden:
+            raise FaultInputError(
+                "It is already hidden." if hidden else "It is not hidden."
+            )
+        if hidden:
+            if unit.source == AssetSource.TEAM or unit.is_verified:
+                raise FaultInputError(
+                    "Only an unverified rider or imported unit can be hidden."
+                )
+            if unit.status == AssetStatus.UNDER_MAINTENANCE:
+                raise FaultInputError("A unit with a team mark is never hidden.")
+            # A rollback (flag off) must hide reported units too, or the old pages
+            # show them as "In service"; no rider write can touch them then.
+            if (
+                assets_enabled()
+                and Issue.objects.filter(
+                    asset_id=asset_id, state__in=OPEN_ISSUE_STATES
+                ).exists()
+            ):
+                raise FaultInputError(
+                    "It has an open issue: dismiss the issue first, or merge the unit."
+                )
+        unit.is_hidden = hidden
+        unit.save(update_fields=["is_hidden"])
+        return FaultResult(outcome=OUT.RECORDED, asset_id=asset_id)
+
+
 # -- adding a unit (build notes 5.5) ---------------------------------------------------
 
 
@@ -1456,7 +1500,6 @@ def _report_new_unit(
     if _limit_reached(who, True, now):
         return FaultResult(error=ERR.LIMIT_REACHED)
     point = transaction.savepoint()
-    added = asset is None
     if asset is None:
         asset = Asset(
             station_id=unit.station_id,
@@ -1488,8 +1531,9 @@ def _report_new_unit(
         transaction.savepoint_rollback(point)
         return result
     transaction.savepoint_commit(point)
-    if added:
-        _on_commit(AlertTrigger.RIDER_ADDED_UNIT, asset.pk)
+    # Added or shown again, riders see a unit appear. Keyed by the issue it opened,
+    # so an earlier alert for the same unit does not silence this one.
+    _on_commit(AlertTrigger.RIDER_ADDED_UNIT, asset.pk, result.issue_id)
     return result
 
 

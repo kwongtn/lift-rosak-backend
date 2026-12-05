@@ -32,15 +32,18 @@ from operation.unit_names import unit_name_for
 NAME_DETAILS = frozenset(
     {"station", "asset_type", "line", "levels", "floor_labels", "platforms", "entrance"}
 )
-# "To review" (build notes 4.5): a team mark older than this needs a look.
-TEAM_MARK_REVIEW_DAYS = 14
 
 
 class AssetToReviewFilter(SimpleListFilter):
+    """ "To review" (build notes 4.5). A team mark's age comes from the rules
+    (function-local: operation -> reporting, admin only)."""
+
     title = "to review"
     parameter_name = "to_review"
 
     def lookups(self, request: HttpRequest, model_admin: Any) -> list[tuple[str, str]]:
+        from reporting.services.lifecycle import TEAM_MARK_REVIEW_DAYS
+
         return [
             ("unverified", "Unverified units"),
             (
@@ -51,6 +54,8 @@ class AssetToReviewFilter(SimpleListFilter):
         ]
 
     def queryset(self, request: HttpRequest, queryset: QuerySet[Any]) -> QuerySet[Any]:
+        from reporting.services.lifecycle import TEAM_MARK_REVIEW_DAYS
+
         if self.value() == "unverified":
             # hidden ones (withdrawn, nothing left to check) are not listed
             return queryset.filter(is_verified=False, is_hidden=False)
@@ -130,7 +135,7 @@ class AssetAdmin(admin.ModelAdmin):
     inlines = [AssetMediaTabluarInline]
     # Moderation actions: they call reporting's services (function-local imports,
     # admin only) and need `reporting.moderate_unit`, not the change permission.
-    actions = ["verify_units", "merge_units"]
+    actions = ["verify_units", "hide_units", "show_units", "merge_units"]
     list_display = [
         "__str__",
         "station",
@@ -226,6 +231,48 @@ class AssetAdmin(admin.ModelAdmin):
                 verified += 1
         noun = "unit" if verified == 1 else "units"
         self.message_user(request, f"Verified {verified} {noun}.")
+
+    @admin.action(
+        description="Hide unit (riders no longer see it)",
+        permissions=["moderate_unit"],
+    )
+    def hide_units(self, request: HttpRequest, queryset: QuerySet[Any]) -> None:
+        self._set_hidden(request, queryset, hidden=True)
+
+    @admin.action(description="Show again", permissions=["moderate_unit"])
+    def show_units(self, request: HttpRequest, queryset: QuerySet[Any]) -> None:
+        self._set_hidden(request, queryset, hidden=False)
+
+    def _set_hidden(
+        self, request: HttpRequest, queryset: QuerySet[Any], hidden: bool
+    ) -> None:
+        """Each unit under its own lock (the service re-checks it there); says how
+        many changed and, per reason, which units were left as they were."""
+        from reporting.services import faults  # operation -> reporting, admin only
+
+        changed = 0
+        skipped: dict[str, list[str]] = {}
+        for unit in queryset.order_by("pk"):
+            try:
+                gone = faults.set_unit_hidden(unit.pk, hidden).error is not None
+            except faults.FaultInputError as exc:
+                skipped.setdefault(str(exc), []).append(str(unit.pk))
+                continue
+            if gone:
+                skipped.setdefault("It no longer exists.", []).append(str(unit.pk))
+                continue
+            changed += 1
+            note = "Hidden from riders." if hidden else "Shown to riders again."
+            self.log_change(request, unit, note)
+        noun = "unit" if changed == 1 else "units"
+        done = f"Hid {changed} {noun}." if hidden else f"Showed {changed} {noun} again."
+        self.message_user(request, done)
+        for reason, pks in skipped.items():
+            units = f"unit {pks[0]}" if len(pks) == 1 else f"units {', '.join(pks)}"
+            verb = "hidden" if hidden else "shown again"
+            self.message_user(
+                request, f"Not {verb}: {units}. {reason}", messages.WARNING
+            )
 
     @admin.action(description="Merge into another unit…", permissions=["moderate_unit"])
     def merge_units(

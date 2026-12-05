@@ -294,7 +294,7 @@ class Asset(TimeStampedModel):
     is_verified = models.BooleanField(default=True, db_default=True)
     verified_at = models.DateTimeField(null=True, blank=True, default=None)
     # Set by the services only: an unverified rider unit with no live issue and no
-    # team mark.
+    # team mark, or an unverified rider or imported unit a moderator hid in admin.
     is_hidden = models.BooleanField(default=False, db_default=False)
     # The team mark: when `status` last changed (admin sets it) and the expected
     # return date (cleared when status is IN_OPERATION again).

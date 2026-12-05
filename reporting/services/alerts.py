@@ -58,7 +58,8 @@ class AlertTrigger(StrEnum):
     # a lift issue closed by the 72-hour rule inside a rider's write (the sweep's
     # closes go into one summary per run instead)
     LIFT_CLOSED_NO_OBJECTION = "LIFT_CLOSED_NO_OBJECTION"
-    # a rider added a unit (not when an exact hidden one was shown again)
+    # a rider added a unit, or added an exact hidden one and so showed it again;
+    # `issue_id` is the issue that adding opened
     RIDER_ADDED_UNIT = "RIDER_ADDED_UNIT"
     # `Issue.needs_review` turned on
     NEEDS_REVIEW = "NEEDS_REVIEW"

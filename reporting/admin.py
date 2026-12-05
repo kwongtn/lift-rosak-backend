@@ -18,12 +18,9 @@ from reporting.models import (
     Resolution,
     Vote,
 )
-from reporting.services import faults
+from reporting.services import faults, lifecycle
 from reporting.services.board import report_entry_id
 from reporting.services.faults import Writer
-
-# "To review" (build notes 4.5): open issues with no news for this long.
-QUIET_DAYS = 14
 
 
 def _count(n: int, noun: str) -> str:
@@ -329,20 +326,24 @@ class VoteAdmin(RetractAllMixin, LockedAdminMixin, admin.ModelAdmin):
 
 
 class IssueToReviewFilter(admin.SimpleListFilter):
+    """ "To review" (build notes 4.5). "No news" starts when the first "Status
+    unknown" can (`UNKNOWN_DAYS_REPORTED`), for every open issue, confirmed ones
+    included, as the build notes ask."""
+
     title = "to review"
     parameter_name = "to_review"
 
     def lookups(self, request: HttpRequest, model_admin: Any) -> list[tuple[str, str]]:
         return [
             ("needs_review", "Needs review"),
-            ("quiet", f"Open, no news for {QUIET_DAYS} days"),
+            ("quiet", f"Open, no news for {lifecycle.UNKNOWN_DAYS_REPORTED} days"),
         ]
 
     def queryset(self, request: HttpRequest, queryset: QuerySet[Any]) -> QuerySet[Any]:
         if self.value() == "needs_review":
             return queryset.filter(needs_review=True)
         if self.value() == "quiet":
-            since = timezone.now() - timedelta(days=QUIET_DAYS)
+            since = timezone.now() - timedelta(days=lifecycle.UNKNOWN_DAYS_REPORTED)
             return queryset.filter(state__in=OPEN_ISSUE_STATES, last_entry_at__lt=since)
         return queryset
 

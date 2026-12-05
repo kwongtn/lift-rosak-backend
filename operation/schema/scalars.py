@@ -260,8 +260,8 @@ def visible_units(
     queryset: Optional[QuerySet[models.Asset]] = None,
 ) -> QuerySet[models.Asset]:
     """The units anyone may see: all but hidden ones (an unverified rider unit with
-    no issue other than dismissed ones and no team mark; the fault services set
-    `is_hidden`). The one filter behind the `Asset` type and every equipment-fault
+    no issue other than dismissed ones and no team mark, or one a moderator hid; the
+    fault services set `is_hidden`). The one filter behind the `Asset` type and every equipment-fault
     resolver, so no path lists a hidden unit."""
     units = models.Asset.objects.all() if queryset is None else queryset
     return units.filter(is_hidden=False)
