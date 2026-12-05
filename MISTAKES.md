@@ -10,6 +10,55 @@
 
 ## Traps
 
+### [2026-12-05] telegram_provider: the webhook accepted any request
+
+**Problem**: `POST /telegram_provider/` logged and dispatched every body it received. Anyone who could reach the URL could send a made-up update and act as any linked rider whose numeric Telegram ID they knew, admin-only `/approve` included (it checks the Firebase claim of the linked account, not where the update came from).
+**Root Cause**: The webhook was registered without Telegram's `secret_token`, and the view did not check `X-Telegram-Bot-Api-Secret-Token`. Startup set the webhook only when the URL changed, so a new secret could never reach Telegram anyway.
+**Fix**: `TELEGRAM_WEBHOOK_SECRET`; `views.has_valid_secret` (`hmac.compare_digest` on bytes, before parsing or logging, 403 on mismatch); `TelegramInbound.authentication_classes = []`, so no DRF session or Basic authenticator runs first; `apps.register_webhook` sends the secret on every start with bounded retries, and a `TelegramError` never stops startup. Sentry's scrubber drops the header. Tests: `telegram_provider/test_webhook_and_verify.py` (`WebhookSecretTests`, including `test_the_secret_is_the_only_authentication`; `RegisterWebhookTests`, `StartupTests`, `SentryScrubberTests`). (uncommitted) Until production sets the secret, unsigned requests are still accepted (marked `shortcut:` in `apps.register_webhook`).
+**Prevention**: Every inbound webhook authenticates the sender before it parses, stores or acts (the X receiver's HMAC is the model). A DRF view that authenticates by its own secret sets `authentication_classes = []`, or the default authenticators run before it. A secret sent in a header must be on Sentry's denylist while `send_default_pii=True`.
+
+### [2026-12-05] telegram_provider / common: `/verify` linking was weak
+
+**Problem**: The handler never checked a code's age (the 1-minute expiry was applied only by the 10-minute sweep), codes came from `random.randint`, attempts were unlimited, a user could hold many live codes, the success reply was sent alongside the save (it could claim success when the save failed), it worked in group chats (the code is then visible to everyone there), it silently replaced an existing link, a non-digit code raised `ValueError` (`int()`), `int()` accepted non-ASCII digits, an edited `/verify` message crashed on `update.message` being `None`, and the nickname went into the HTML reply unescaped.
+**Root Cause**: The handler trusted the code lookup alone and ran its writes and reply with `asyncio.gather`. No limit or chat-type check existed.
+**Fix**: `handlers.verify` rewritten (expiry check, `[0-9]{6}`, cache-backed limits of 5 per ID and 60 overall per 15 minutes, private chats only, code claimed under a lock on the account, only `telegram_id` saved, reply last, refusals for either side already linked); `UserVerificationCode.issue_for_user` (one live code, `secrets`); `VERIFICATION_CODE_EXPIRE_MINUTES = 5`; `/unlink`; admin action "Unlink Telegram account". Tests: `telegram_provider/test_webhook_and_verify.py` (`VerifyHandlerTests`, `UnlinkHandlerTests`), `common/test_verification_code.py`. (uncommitted)
+**Prevention**: An account-linking step consumes its secret atomically, limits guesses before it checks, refuses to move an existing link, and replies only after the write commits.
+
+### [2026-12-05] cache: `aincr` is not atomic and resets the expiry
+
+**Problem**: A counter written with `await cache.aadd(...)` then `await cache.aincr(key)` loses concurrent counts, and every hit resets the expiry to the default timeout (300 s), so the window is not the one asked for.
+**Root Cause**: Django 5.2's `BaseCache.aincr` is `aget` plus `aset` (with the default timeout), and `RedisCache` does not override it. Only the sync `incr` uses Redis `INCR`.
+**Fix**: The `/verify` limiter calls the sync `cache.add` and `cache.incr` through `sync_to_async` (`handlers._count_verify_attempt`); `test_attempt_window_is_fifteen_minutes` pins the window. (uncommitted)
+**Prevention**: For counters, use the sync `incr` via `sync_to_async`, never `aincr`.
+
+### [2026-12-05] common: clearing `User.telegram_id` in admin saves `""`, which is unique
+
+**Problem**: Clearing the Telegram ID field in the `User` admin form stores `""`, not NULL, and the column is unique, so the second user cleared that way fails to save.
+**Root Cause**: `TextField.formfield()` keeps `empty_value=""` even for a `null=True` column (`CharField.formfield()` does not).
+**Fix**: _Form unchanged; use the action._ The `UserAdmin` action "Unlink Telegram account" sets NULL (`queryset.update`). `/verify` treats `""` as not linked. Test: `common/test_verification_code.py` (`UserAdminUnlinkTelegramTests`). (uncommitted)
+**Prevention**: For a nullable unique text column edited in admin, clear it with an action (or a form field with `empty_value=None`), never the plain form.
+
+### [2026-12-05] common: uploads were published without screening
+
+**Problem**: Every upload staged `PENDING` (every untrusted one except Telegram video, which was held) reached the public gallery unscreened. `check_temporary_media_nsfw` returned at `temp_media.status is not TemporaryMediaStatus.PENDING`: the column holds a plain string, never the enum member, so the identity test was always true and the classifier never ran (since `f7f5ed0`, August 2023). Independently, convert refused only `BLOCKED`, `TO_DELETE` and `INVALID_UPLOAD`, so the signal's own convert dispatch, the cleanup re-drive of `PENDING` and any other caller published a `PENDING` row. Had the classifier run, it would still have raced convert (the 2026-10-21 entry, merged here), had no timeout, and crashed or cleared on an answer without a usable score.
+**Root Cause**: A deny-list in the publishing task instead of an allow-list; `is` used to compare a database value with an enum; moderation beside conversion instead of in front of it.
+**Fix**: Convert publishes only `CLEARED` / `TRUSTED_CLEARED` / `OVERRIDE_CLEARED`; the signal sends untrusted `PENDING` rows to the classifier only; the classifier compares by value, times out after 30 s, holds (`AWAITING_REVIEW`) on any failure or unusable score and for a video it can recognise (`metadata["mime_type"]`), and writes its verdict only onto a row still `PENDING`; the beat task retries only the cleared statuses. Tests: `common/test_upload_screening.py`. (uncommitted)
+**Prevention**: A publishing step takes an allow-list of statuses. Compare enum values with `==`. Any external verdict fails closed: test that every failure shape (exception, timeout, non-2xx, bad body, missing, bool, NaN, infinity) leaves no `Media` row.
+
+### [2026-12-05] common / incident: anyone could attach photos to any incident
+
+**Problem**: `POST /upload/` stored `related_id` as `calendar_incident_id` without checking that the incident existed, was not soft-deleted, or belonged to the uploader. Any signed-in user could attach photos to any incident. A wrong ID published the photo anyway: convert created the `Media` row, then the `CalendarIncidentMedia` insert failed, leaving a public unattached photo, and each retry added another. A spotting photo whose uploader was not the event's reporter behaved the same way (the `RuntimeError` came after `Media` was created).
+**Root Cause**: No ownership or existence check at the upload edge; `Media` and its link were written in separate autocommitted statements.
+**Fix**: The view answers 404 for a non-integer, missing or soft-deleted incident and stores nothing; an uploader who is neither the author nor an admin is staged `AWAITING_REVIEW` and answered `201 {"status": "AWAITING_REVIEW"}`. Convert locks the upload row, re-checks its status and the incident, and writes `Media`, the link and `TO_DELETE` in one transaction (`common.tasks._publish`); a gone incident sets `INVALID_UPLOAD`. (uncommitted)
+**Prevention**: Validate the target and the caller's right to it at the edge. Write a public row and the row that makes it reachable in one transaction.
+
+### [2026-12-05] incident: a bad station ID left a half-written line status report
+
+**Problem**: `submitLineStatusReport` with a station ID that does not exist returned an error but kept the report row, with no stations. The web line status sheet triggered this because it sent `StationLine` IDs as station IDs.
+**Root Cause**: `_create_line_status_report` writes the row and then the station links. Only the link-submission path wrapped the two in a transaction. The foreign key is deferred, so the failure appears when the second write commits, after the first already has.
+**Fix**: `@transaction.atomic` on `_create_line_status_report`. Test: `incident/test_line_status_atomic.py`. (uncommitted) A `StationLine` ID that happens to equal a `Station` ID still attaches the wrong station: that half is a web fix (rosak_firebase, `feat/asset-faults-phase0` branch).
+**Prevention**: A helper that makes more than one write owns its transaction instead of relying on callers. A `TestCase` never reaches COMMIT, so a deferred foreign key does not fail at the write (Django checks it only at teardown, after the assertions): force the failure in the test. Avoid `TransactionTestCase` in the Django test tree, because its flush deletes the rows the data migrations seed.
+
 ### [2026-10-24] incident / common: an aware client datetime never equals a stored naive one, and the operator CLI read UTC days
 
 **Problem**: A sweep that anchors every timing to Kuala Lumpur time (`USE_TZ = False`, `TIME_ZONE = "Asia/Kuala_Lumpur"`) found four backend defects:
@@ -62,7 +111,7 @@
 **Problem**: All five packages changed the GraphQL schema. The coupling to `rosak/tests/snapshots/schema.graphql` is easy to miss, and one work-package brief did not mention it. `test_schema_snapshot_matches_committed_baseline` fails until the file equals `str(schema)`. Two cases surprise people:
 
 - Turning a declarative filter field into a `filter_field` moves it after `AND`, `OR`, `NOT` and `DISTINCT` in the printed SDL. The name and type are unchanged, but the snapshot differs (`stationLine`, `b8a56ab`). A pure reorder is not a breaking change.
-- A removed or retyped field is breaking by graphql-core's definition. `test_no_breaking_changes_detected` compares the live schema with the SDL committed at `HEAD` and fails until the change is named in `EXPECTED_ACCEPTED_BREAKING_CHANGES` and the pinned count is raised (16 entries now). An added input field needs no entry.
+- A removed or retyped field is breaking by graphql-core's definition. `test_no_breaking_changes_detected` compares the live schema with the SDL committed at `HEAD` and fails until the change is named in `EXPECTED_ACCEPTED_BREAKING_CHANGES` and the pinned count is raised (17 entries now). An added input field needs no entry.
 
 **Root Cause**: The snapshot is a second copy of the schema that a person must refresh, and the failure shows only in the full suite. The printed order is the declarative fields, then `AND`, `OR`, `NOT` and `DISTINCT`, then the `filter_field` methods.
 **Fix**: Each package regenerated the file in the same commit as its schema change. Generate it in the container and write it from the host shell, so the file keeps your ownership: `docker compose exec -T app python -c 'import os, django; os.environ.setdefault("DJANGO_SETTINGS_MODULE", "rosak.settings"); django.setup(); from rosak.schema import schema; print(str(schema))' 2>/dev/null > new.graphql`. Diff `new.graphql` against the snapshot, then copy it over `rosak/tests/snapshots/schema.graphql`. Stderr carries a Telegram warning, so drop it.
@@ -150,20 +199,6 @@
 **Root Cause**: Schema drift. Migrations create a UNIQUE **constraint**, but the dev DB (restored from a dump) has only a unique **index** of the same name, and no `_like` index. Django's AlterField emits `ALTER TABLE ... DROP CONSTRAINT <name>`, which cannot drop a bare index. Seen only on this column (`code`/`display_name` are real constraints); production's form is unverified.
 **Fix**: `operation/migrations/0018` drops the uniqueness by column through `connection.introspection.get_constraints()`: `DROP INDEX` for an index, `DROP CONSTRAINT` for a constraint, plus the `_like` index (`d0a2dd9`). Run forward, reverse and forward again on the dev DB.
 **Prevention**: Before a migration that removes or renames a constraint or index, compare `pg_constraint` / `pg_indexes` on the dev DB with what migrations would build, and drop by column rather than by name when they differ.
-
-### [2026-10-21] common: media tasks re-enqueue themselves forever (`time.sleep(2)`, no cap) when their row is missing
-
-**Problem**: `check_temporary_media_nsfw`, `convert_temporary_media_to_media_task` and `add_width_height_to_media_task` (`common/tasks.py`) treat "row not found" as transient: `time.sleep(2)`, then `apply_async` of themselves with the same kwargs. There is no counter and no cap (`bind=True` but nothing reads `self.request.retries`). A row that never appears (deleted by the `TO_DELETE` purge in `cleanup_temporary_media_task`, a wrong id, a `filename` that never matches `Media.file`) loops forever, and each cycle blocks a worker for 2 s.
-**Root Cause**: A "wait for the row" workaround written as an unbounded self-requeue instead of a bounded Celery retry.
-**Fix**: _Not fixed._ Replace the sleep-and-requeue with `self.retry(countdown=2, max_retries=N)` (or `apply_async(countdown=2)` with a carried attempt counter) and log or dead-letter at the cap.
-**Prevention**: Every task that re-enqueues itself needs an attempt cap and must never `sleep` inside a worker (repo rule: Celery retries are bounded).
-
-### [2026-10-21] common: the NSFW verdict cannot reliably gate publishing — convert and the NSFW check race
-
-**Problem**: `common/signals.py::convert_temporary_media_to_media` dispatches `convert_temporary_media_to_media_task` **and** `check_temporary_media_nsfw` together for every `PENDING` upload from a non-trusted uploader. Convert refuses only `BLOCKED` / `TO_DELETE` / `INVALID_UPLOAD`, so it processes a `PENDING` row without waiting for a verdict and ends by setting `TO_DELETE`; the NSFW task then returns at `status is not PENDING` and never scores the image. Which task wins decides whether `BLOCKED` stops publication. The NSFW task's `CLEARED` branch dispatches convert again, and `cleanup_temporary_media_task` re-drives `PENDING` rows older than 5 minutes into convert regardless of any verdict. Videos skip the NSFW check by design.
-**Root Cause**: Moderation sits beside conversion instead of in front of it: `PENDING` is both the state the NSFW task needs to see and a state convert accepts, and no code orders the two tasks.
-**Fix**: _Not fixed._ Order them explicitly: NSFW first, convert only from `CLEARED` / `TRUSTED_CLEARED` (videos exempt on purpose), and revisit the cleanup task's `PENDING` re-drive.
-**Prevention**: A moderation gate must be the only path to publish. Test that a `BLOCKED` verdict (and a missing verdict for a non-trusted image) leaves no `Media` row.
 
 ### [2026-10-20] operation: date-only `lastSpottingDate` cannot order same-day sightings
 
@@ -393,28 +428,27 @@
 **Fix**: _Partly fixed._ Migration `0016_featureflag_alter_media_file_data` seeds one disabled row per `FeatureFlagType`; a row missing later (e.g. truncated by a `TransactionTestCase`) still reads as off. Still open: split the GC flag from the upload flag.
 **Prevention**: Separate `IMAGE_UPLOAD` vs `STORAGE_GC_ENABLED` flags; tests needing the flag `get_or_create` it.
 
-### [2026-08-24] common: `Media` scalar non-null mismatch
+### [2026-08-24] common: `Media` scalar non-null mismatch (recurred in `operation` 2026-12-05)
 
 **Problem**: `MediaScalar`/`MediaType` (`common/schema/scalars.py`) declare `width: int` / `height: int` non-null while `Media.width`/`height` are `null=True, default=None`, so exposing more rows raises non-null resolution errors on legacy media.
 
 - **Recurrence 2026-10-21, `MediaType.file` (resolved).** It is non-null, but `Media.file` is `''` on 417 of the 2,856 rows of the dev DB, so `MediaType.get_queryset` now hides fileless rows from `medias` and `media(id)` (see Fixed). The widths below are still open.
+- **Recurrence 2026-12-05, `operation` `Asset.officialid` (resolved).** The scalar declared `officialid: str` over a `null=True` column, so one lift or escalator with no official ID failed every query that selected it, including the station page and the line page's station assets (`Cannot return null for non-nullable field Asset.officialid.`). Every test fixture gave each unit an ID, so nothing noticed. It is `Optional[str]` now, an accepted breaking change in `rosak/tests/test_schema_snapshot.py`. Test: `operation/test_asset_officialid.py`. (uncommitted)
 
 **Root Cause**: Scalar nullability was not matched to the model.
 **Fix**: _Not fixed._ Make the scalar widths `Optional[int]` or backfill dimensions. For `file`: `Optional[DjangoFileType]` plus a `url` field on `MediaType`. The nullability change is a breaking change by graphql-core's rules, so it needs an entry in `EXPECTED_ACCEPTED_BREAKING_CHANGES` (`rosak/tests/test_schema_snapshot.py`, count pinned) and a regenerated snapshot.
-**Prevention**: Contract test asserting model nullability matches Strawberry scalar nullability.
+**Prevention**: Contract test asserting model nullability matches Strawberry scalar nullability. Until one exists, give one test fixture a NULL in each nullable column a client query selects.
 
 ### [2026-08-24] admin: ModelAdmin configuration defects
 
-**Problem**: Five admin defects, one theme: the admin is never smoke-tested.
+**Problem**: Three admin defects remain, one theme: the admin is never smoke-tested.
 
-- `common.TemporaryMediaAdmin.prettified_metadata` calls `self.prettify_json()` but inherits `admin.ModelAdmin`, not `generic.admin.JsonPrettifyAdminMixin`, so it raises `AttributeError` (and has no `return`).
-- `MediaAdmin` / `TemporaryMediaAdmin` use `search_fields = ["uploader"]` (an FK, not a text field), so admin search raises `FieldError`.
 - `operation.LineAdmin` assigns `list_editable` twice; the second wins and drops `status` inline editing.
-- `TemporaryMediaStatus.RETRY_ELAPSED` (`common/enums.py`) is assigned nowhere, so permanently dead uploads sit in `PENDING` indistinguishable from fresh rows. Assign it at `fail_count >= 5` and persist the exception string into `metadata` (`common/tasks.py`).
+- `TemporaryMediaStatus.RETRY_ELAPSED` (`common/enums.py`) is assigned nowhere, so permanently dead uploads stay in their cleared status with `fail_count` 5. Assign it at `fail_count >= 5` and persist the exception string into `metadata` (`common/tasks.py`).
 - `chartography.SourceCustomLine.mapped_lines` uses an explicit `through`, so Django omits it from the admin form; `SourceCustomLineLineMapping` is unregistered and `SourceCustomLineAdmin` has no inline, so the admin-editable reconciliation escape hatch is unreachable.
 
 **Root Cause**: Missing mixin, FK used as a text lookup, duplicate attribute assignment, a dead status enum never wired into the retry cutoff, an explicit through not paired with an inline.
-**Fix**: _Not fixed._ Inherit `JsonPrettifyAdminMixin` and return the highlighted HTML; `search_fields = ["uploader__nickname"]`; fix `list_editable`; wire `RETRY_ELAPSED`; add a `TabularInline` for the through model.
+**Fix**: _Partly fixed 2026-12-05 (uncommitted):_ `TemporaryMediaAdmin` inherits `JsonPrettifyAdminMixin` and returns the HTML, and both media admins search `uploader__nickname` and `uploader__firebase_id` (admin client tests in `common/test_upload_screening.py`). Open: fix `list_editable`; wire `RETRY_ELAPSED`; add a `TabularInline` for the through model.
 **Prevention**: Admin smoke test hitting every `ModelAdmin` change view (and creating a `SourceCustomLine` mapping through the UI); exhaustive status-transition test asserting every enum member is reachable; review `list_editable`/`search_fields` when an admin changes.
 
 ### [2026-08-24] resolvers & loaders: per-key batch state and per-node re-fetch
@@ -556,6 +590,7 @@
 
 Historical fixes with no live action; kept so the ground isn't re-covered. Full detail in git.
 
+- **2026-10-21** — `common`: media tasks re-enqueued themselves forever (`time.sleep(2)`, no cap) when their row was missing. Fixed 2026-12-05 (uncommitted): screening and convert are queued on commit and return on a missing row, and `add_width_height_to_media_task` uses `self.retry(countdown=2, max_retries=5)`. **A task that waits for a row needs an attempt cap and must never `sleep` inside a worker.**
 - **2026-10-21** — `common`: a photo on an anonymous spotting named its reporter. `events { medias { uploader { nickname shortId } } }` returned the uploader of each photo although `reporter` is `null` on the event (the upload task makes uploader and reporter the same user), logged out; `medias`, `media(id)`, `UserScalar.mediaCount` and sorting `medias` by `uploader` gave the same link. Decision F043: the photo stays visible and its uploader is `null` for everyone but the uploader and admins. Both types over `Media` (`MediaScalar`, `MediaType`) take their `uploader` from `uploader_field()` (a fail-silent `PermissionExtension` around `CanSeeUploader`), which asks `viewer_can_see_uploader`: `anonymous_uploader_from_media_loader` (media id to uploader id for media of an anonymous event, one query per request) then `viewer_is_owner_or_admin`. `uploader` is nullable in the schema; `mediaCount` leaves those photos out for other viewers; `MediaOrder` lost `uploader`. A first idea, hiding `EventScalar.medias` behind `self.is_anonymous`, would have crashed: the optimizer defers that column on `events` and the `addEvent` payload is a hand-built dataclass without it, so decide from a loader keyed on the id (`73b1006`). **Gate a relation on every type that exposes it; grep the schema for each type over the model, not for the one query that leaked.**
 - **2026-10-21** — `common`: `withMostEntries` raised `IndexError` for a viewer who can see no events, which since the profile gate nulled `publicUser` for every user whose spottings are all anonymous and for a new user's own `user { … }`. It is now nullable and returns `null` for no rows. The profile page also asks `spottingTrends(freeRange: true)`, which failed the same way on an empty range (`date - None`); `get_trends` now falls back to its default start. Pinned by `AnonymousSpottingsOnProfileTests.test_a_profile_with_only_anonymous_spottings_still_loads_for_strangers` and `test_get_user_data_query_profile_aggregates` (`0ebb6c7`).
 - **2026-10-21** — `common`: `mediasGroupByPeriod` and its `medias` loader still counted NULL-file rows. `~Q(file="")` compiles to `NOT (file = '' AND file IS NOT NULL)`, which keeps NULL, while `MediaType.get_queryset` hid them, so the year slider could show more photos than the feed lists (dev has none; production unverified). One `FILELESS_MEDIA` filter now serves the feed, the group-by and the loader. The ORM stores `''` for an empty file, so a test needs `aupdate(file=None)` to get a real NULL (`69ecc4e`).
@@ -592,7 +627,7 @@ Historical fixes with no live action; kept so the ground isn't re-covered. Full 
 - **2026-09-13** — `incident`: migrations `0015`/`0016` backfill pre-existing rows to `LIVE`; the `DRAFT` default governs only rows created afterwards (`038d23b`).
 - **2026-09-12** — `common`: video conversion branches on `metadata["mime_type"]` and skips PIL/EXIF instead of raising `UnidentifiedImageError` (`82addcc`).
 - **2026-09-12** — `rosak`: regenerate `rosak/tests/snapshots/schema.graphql` whenever GraphQL fields or types change (`0ff57ec`).
-- **2026-08-24** — `common`: NSFW moderation re-enabled for non-trusted uploads, trusted clearance preserved (`1e2a421`).
+- **2026-08-24** — `common`: NSFW moderation re-enabled for non-trusted uploads, trusted clearance preserved (`1e2a421`). It stayed ineffective until 2026-12-05, because the task's `is not` check skipped every upload (see the screening entry under Traps).
 - **2026-08-24** — `common`: `get_default_start_time()` uses `date.replace()` so YEAR/MONTH/WEEK no longer raise `AttributeError` (`bb1e519`).
 - **2026-08-24** — `incident`: `StationIncident`'s `UniqueConstraint` gained `condition=Q(is_last=True)`, matching `VehicleIncident` (`1e2a421`).
 - **2026-08-24** — `spotting`: `markAsRead` un-gated from `IsAdmin` to `IsLoggedIn` (`1e2a421`).
