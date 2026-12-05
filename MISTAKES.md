@@ -10,6 +10,13 @@
 
 ## Traps
 
+### [2026-12-05] common: an animated upload was screened on one frame
+
+**Problem**: The NSFW classifier scores a single image, but an animated GIF, APNG or WebP was cleared on that score and published whole. A web video, which carries no MIME type, was sent to the classifier as an image too.
+**Root Cause**: Screening trusted `metadata["mime_type"]`, which only Telegram staging records, to tell video from image, and never looked at the file.
+**Fix**: `check_temporary_media_nsfw` opens the file with Pillow first and holds what is unreadable or has more than one frame, except MPO, a phone's JPEG whose extras viewers do not play (`common/tasks.py::_unscorable`; tests in `common/test_upload_screening.py`).
+**Prevention**: A screen must cover everything that gets published, not a sample of it; when it cannot, hold. Check the file's content, not what the uploader's path says about it.
+
 ### [2026-12-05] reporting: a unit shown again by a rider sent no moderator alert
 
 **Issue**: When a rider added a unit that exactly matched a hidden rider unit, the service showed the hidden unit again but sent no "Unit added by a rider" alert, although riders saw a unit appear (product spec 7.10). Had it been sent, the dedupe key `asset-alert:RIDER_ADDED_UNIT:<asset id>` (30 days) would have silenced it after the unit's first alert.
