@@ -1097,6 +1097,10 @@ def retract_all_by_user(
         flag_on = assets_enabled()
         reports = Report.available_objects.filter(reporter_id=user_id)
         votes = Vote.available_objects.filter(user_id=user_id)
+        # shortcut: the account's units are read before they are locked, so a merge
+        # committing in between can leave moved entries live. The only caller passes
+        # `expected`, which rolls such a run back; lock, then re-read, before adding
+        # another caller.
         asset_ids = set(reports.exclude(asset=None).values_list("asset_id", flat=True))
         asset_ids |= set(
             votes.exclude(report__asset=None).values_list("report__asset_id", flat=True)

@@ -10,6 +10,41 @@
 
 ## Traps
 
+### [2026-12-05] Postgres: an advisory lock taken inside a rolled-back savepoint is released
+
+**Problem**: The retract-all confirmation ran `retract_all_by_user(dry_run=True)` inside an outer `transaction.atomic()`, compared it with the page, then ran the real retraction, assuming the dry run's `pg_advisory_xact_lock`s stayed held. They did not: other writes could commit between the check and the retraction, which then did more than the page showed.
+**Root Cause**: A nested `atomic()` is a savepoint; `transaction.set_rollback(True)` rolls it back, and Postgres releases every lock (advisory ones included) acquired after that savepoint. Checked on the dev database: held inside the savepoint, gone after `ROLLBACK TO SAVEPOINT`.
+**Fix**: One run: `retract_all_by_user(pk, expected=digest)` compares its own result under its locks and rolls back (`RetractAllResult.changed`) when it differs (`reporting/services/faults.py`, `reporting/admin.py`). Test: `reporting/test_fault_fixes.py::RetractAllOnceTests`. (uncommitted)
+**Prevention**: Never rely on a lock taken in a savepoint that rolls back. Check and act in the same transaction, after the locks.
+
+### [2026-12-05] reporting: writes read the clock or a row's unit before taking the unit's lock
+
+**Problem**: (1) `now` was read before the advisory locks, so a write that waited dated its rows earlier than writes committed while it waited: a retract-all hold row could sort before a "works" and the issue closed (product spec 8.1 rule 8). (2) `retract` and `moderate_issue` read the entry's or issue's unit, then locked it; a merge committed meanwhile left them working on the deleted unit (an unprojected issue, or a dismissal row whose FK failed at commit). (3) Adding a unit reused a hidden unit found before its lock with `refresh_from_db()`, which raised `DoesNotExist` when a merge deleted it, and matched any hidden unit, not only unverified rider units.
+**Root Cause**: State read outside the lock that protects it.
+**Fix**: Writes that date entries read the clock after their last lock; `retract` and `moderate_issue` re-read the unit after locking and answer `CHANGED` if it moved; the hidden-unit reuse filters `source=RIDER, is_verified=False` and re-reads with that filter after its lock, adding a unit if it is gone. Tests: `reporting/test_fault_fixes.py` (`ClockAfterLocksTests`, `MovedWhileWaitingTests`, `HiddenUnitReuseTests`). (uncommitted)
+**Prevention**: In `faults.py`, anything decided from a row (its unit, its time) is read after the lock on that unit. Test a race by running the other write inside a patched `_lock`. One known exception, marked `shortcut:`: `retract_all_by_user` reads the account's units before locking them, and its only caller's digest check rolls back a run that a merge overtook.
+
+### [2026-12-05] reporting: alert dedupe keys outlived what they guarded
+
+**Problem**: A second "marked for review" after a moderator's review was silent for 30 days; a send that errored or was dead-lettered kept its key, so that alert (or the sweep summary's issues) was silent for 30 days too.
+**Root Cause**: The key was claimed with `cache.add` before the send and never released, and the review key did not change with a review.
+**Fix**: The `NEEDS_REVIEW` key carries `Issue.reviewed_at`; a failed send deletes its keys (`reporting/tasks.py::_release`). Tests: `reporting/test_fault_fixes.py` (`ReviewAlertAgainTests`, `FailedSendTests`). (uncommitted)
+**Prevention**: A dedupe key names everything that makes the message new, and is given back when the message did not go out.
+
+### [2026-12-05] reporting: GraphQL fault reads re-ran the rules per field and kept stale entries across mutations
+
+**Problem**: Every count field, `mySide` and `phases` re-ran `lifecycle.evaluate` (and `entries`/`myLastEntry` re-sorted), so aliases multiplied CPU (1.45 s measured for one anonymous query). Several fault mutations in one document shared the request's loaders, so a later result could show an entry an earlier one had loaded and the later one retracted.
+**Root Cause**: Derived values computed in each resolver from the loader's list; loaders never cleared after a write.
+**Fix**: `entries_loader` returns an `IssueLog` (`reporting/schema/loaders.py`) whose `evaluation`, `ordered` and `can_say` (the `viewerCanSay…` answers) are cached per issue per request; each mutation clears `entries_loader` and `viewer_claims_loader` after its write (`reporting/schema/mutations.py::_respond`). Tests: `reporting/test_fault_fixes.py` (`OneEvaluationPerRequestTests`, `SharedLoaderTests`). (uncommitted)
+**Prevention**: Derive once per loader key, not per field; a mutation clears the loaders its write makes stale.
+
+### [2026-12-05] reporting: small rule gaps found by review
+
+**Problem**: (1) Claim, undo, claim again on a team-marked unit sent a second claim (the 12-hour guard read live claims only). (2) A team mark set in Django admin on a hidden rider unit left it hidden. (3) "Unverified units" listed hidden withdrawn units. (4) The dismiss page said riders would see the issues as dismissed (dismissed issues are not public). (5) The sweep read the feature flag once per issue.
+**Root Cause**: Each a missed case in new code.
+**Fix**: (1) `Report.all_objects` in `faults._team_claim` and in the viewer-claims loader; (2) `AssetAdminForm.save` clears `is_hidden` when the status is `UNDER_MAINTENANCE`; (3) the filter adds `is_hidden=False`; (4) "Riders will no longer see them."; (5) one read per run. Tests: `reporting/test_fault_fixes.py` (`TeamClaimRepeatTests`, `TeamMarkOnHiddenUnitTests`, `AdminPageTests`, `SweepFlagTests`). (uncommitted)
+**Prevention**: Limits count undone entries; services and admin forms keep `is_hidden` consistent with the hide rule.
+
 ### [2026-12-05] celery: publishing can block for minutes when Valkey is unreachable
 
 **Problem**: `task.delay()` / `apply_async()` with the default settings stayed blocked for more than 25 s (measured, then stopped) against a broker address that accepts and never answers, or that drops the SYN. In a request (an `on_commit` hook) that is a rider waiting.
