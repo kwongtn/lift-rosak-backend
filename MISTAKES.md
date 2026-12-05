@@ -80,6 +80,20 @@
 **Fix**: The branch parses the id with `parse_int_id`, answers 404 when no event matches and stores the event id as an integer. Test: `test_an_upload_for_no_live_spotting_is_404_and_stores_nothing`. (uncommitted)
 **Prevention**: Every `related_id` branch of `GenericUpload` resolves its target with `filter(...).afirst()` and answers 404, never `aget`.
 
+### [2026-12-05] telegram_provider: any photo in a line chat attached to the sender's latest spotting
+
+**Problem**: The `media` handler staged every photo, video, animation or image document a linked rider sent in a line chat and attached it to that rider's most recent spotting on the line, whatever the photo showed and whenever it was sent. An unlinked sender got a `/verify` prompt for every photo. With uploads off, the reply promised the photo "will be published once uploads are re-enabled", though screening still decides that.
+**Root Cause**: The handler had no way to know which spotting a photo documents, so it guessed. A line chat carries everyone's media, so the guess picked up photos that were never meant for the site.
+**Fix**: Media attaches only as a reply to the sender's own `/spot` in the same chat, and to that spotting. No sender or no reply returns before any query; otherwise one `TelegramSpottingEventLog` lookup (replied-to message id, this chat id, spotting not deleted, reporter linked to the sender). No match stages nothing and replies and reacts to nothing, for every kind, before the unsupported-type and no-line replies and before any download. The uploads-paused reply no longer promises publication. `/help_spotting` explains the reply rule. Tests: `telegram_provider/test_media_reply.py`; `MediaHandlerTests` now stubs the log lookup. (uncommitted)
+**Prevention**: A handler that turns a chat message into public content binds it to an explicit target the sender chose (a reply, an id), never to "the latest". Ignore everything else silently in a shared chat. A user-facing reply promises only what the code guarantees.
+
+### [2026-12-05] telegram_provider: `/spot` and `/link` could bind their provenance to another chat's message
+
+**Problem**: `/spot` and `/link` found their own `TelegramLogs` row by `payload.message.message_id` alone and took the newest. Telegram message ids are unique only per chat, so when another chat logged the same id later, the spotting or link was bound to that chat's message, and `/delete`, `/deletelink` and the new media reply rule (all chat-scoped) could not find it.
+**Root Cause**: The provenance lookup was written before more than one line chat existed; `/delete` had the chat filter, the writers did not.
+**Fix**: Both lookups also filter `payload.message.chat.id` on the update's chat. Tests: `ProvenanceIsChatScopedTests` in `telegram_provider/test_media_reply.py`. (uncommitted)
+**Prevention**: Every lookup by Telegram message id filters the chat id too.
+
 ### [2026-10-24] incident / common: an aware client datetime never equals a stored naive one, and the operator CLI read UTC days
 
 **Problem**: A sweep that anchors every timing to Kuala Lumpur time (`USE_TZ = False`, `TIME_ZONE = "Asia/Kuala_Lumpur"`) found four backend defects:
