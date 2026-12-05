@@ -1,11 +1,9 @@
-import hashlib
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Any
 
 from django.contrib import admin, messages
 from django.contrib.admin import helpers
-from django.db import transaction
 from django.db.models import Model, QuerySet
 from django.http import HttpRequest
 from django.template.response import TemplateResponse
@@ -22,7 +20,7 @@ from reporting.models import (
 )
 from reporting.services import faults
 from reporting.services.board import report_entry_id
-from reporting.services.faults import RetractAllResult, Writer
+from reporting.services.faults import Writer
 
 # "To review" (build notes 4.5): open issues with no news for this long.
 QUIET_DAYS = 14
@@ -127,25 +125,12 @@ class ModerationPermissions:
         return request.user.has_perm("reporting.block_account")
 
 
-def _preview_key(result: RetractAllResult) -> str:
-    """What the confirmation page showed for one account; a different one on POST
-    means the account's entries or its issues changed in between."""
-    shown = (
-        result.reports,
-        result.votes,
-        sorted(map(str, result.reopened)),
-        sorted(map(str, result.withdrawn)),
-        sorted((str(a), str(b)) for a, b in result.combined),
-    )
-    return hashlib.sha256(repr(shown).encode()).hexdigest()
-
-
 class RetractAllMixin(ModerationPermissions):
     """ "Retract all by these accounts and block them": from the selected reports or
     votes to the accounts that wrote them. The confirmation page lists, per account,
     what would be retracted and which issues would reopen, be withdrawn or combined
-    (a dry run); the POST carries that preview back and changes nothing for an
-    account whose preview no longer matches."""
+    (a dry run); the POST carries that preview's digest back and the service keeps
+    nothing for an account whose result no longer matches it."""
 
     def account_ids(self, queryset: QuerySet[Any]) -> set[int]:
         raise NotImplementedError
@@ -200,7 +185,7 @@ class RetractAllMixin(ModerationPermissions):
             "reopened": [issues[pk] for pk in result.reopened],
             "withdrawn": [issues[pk] for pk in result.withdrawn],
             "combined": [(issues[a], issues[b]) for a, b in result.combined],
-            "preview": _preview_key(result),
+            "preview": result.digest(),
         }
 
     def _retract_all(self, request: HttpRequest, user_ids: list[int]) -> None:
@@ -209,14 +194,13 @@ class RetractAllMixin(ModerationPermissions):
         reports = votes = blocked = 0
         changed = []
         for pk in user_ids:
-            with transaction.atomic():
-                # The dry run's locks hold until this block ends, so nothing can
-                # change between the check and the retraction.
-                current = faults.retract_all_by_user(pk, dry_run=True)
-                if request.POST.get(f"preview_{pk}") != _preview_key(current):
-                    changed.append(pk)
-                    continue
-                result = faults.retract_all_by_user(pk)
+            # One run: it compares itself with the page under its own locks (a
+            # separate dry run's locks go when its savepoint rolls back).
+            shown = request.POST.get(f"preview_{pk}", "")
+            result = faults.retract_all_by_user(pk, expected=shown)
+            if result.changed:
+                changed.append(pk)
+                continue
             reports, votes, blocked = (
                 reports + result.reports, votes + result.votes, blocked + 1,
             )  # fmt: skip

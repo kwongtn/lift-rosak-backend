@@ -60,6 +60,17 @@ def _run(call: Callable[[], FaultResult]) -> AssetReportResult:
     return _answer(_write(call))
 
 
+async def _respond(info: Info, call: Callable[[], FaultResult]) -> AssetReportResult:
+    """Run the write, then drop what this request's loaders hold about entries and
+    claims: the result's fields, and any later mutation of the same document, read
+    the log as the write left it."""
+    answer = await sync_to_async(_run)(call)
+    loaders = info.context.loaders["reporting"]
+    loaders["entries_loader"].clear_all()
+    loaders["viewer_claims_loader"].clear_all()
+    return answer
+
+
 def _writer(info: Info) -> Writer:
     return Writer.user(info.context.user.pk)
 
@@ -82,8 +93,9 @@ async def report_asset_problem(
         problem=value(input.problem) or "",
         label_seen=value(input.label_seen) or "",
     )
-    return await sync_to_async(_run)(
-        lambda: faults.report_problem(writer, **kwargs)  # type: ignore[arg-type]
+    return await _respond(
+        info,
+        lambda: faults.report_problem(writer, **kwargs),  # type: ignore[arg-type]
     )
 
 
@@ -101,14 +113,15 @@ async def report_asset_working(
     asset_id = int_id(input.asset_id, "assetId")
     issue = None if issue_id is None else uuid_id(issue_id, "issueId")
     seen_at = naive_kl(seen) if isinstance(seen, datetime) else None
-    return await sync_to_async(_run)(
+    return await _respond(
+        info,
         lambda: faults.report_working(
             writer,
             asset_id=asset_id,
             client_key=input.client_key,
             issue_id=issue,
             seen_last_broken_at=seen_at,
-        )
+        ),
     )
 
 
@@ -116,4 +129,4 @@ async def retract_asset_entry(info: Info, entry_id: strawberry.ID) -> AssetRepor
     """Undo the viewer's own entry within 15 minutes. "Not found" and "not yours"
     answer alike (`CHANGED`)."""
     writer = _writer(info)
-    return await sync_to_async(_run)(lambda: faults.retract(writer, str(entry_id)))
+    return await _respond(info, lambda: faults.retract(writer, str(entry_id)))

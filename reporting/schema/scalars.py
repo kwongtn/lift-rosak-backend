@@ -30,6 +30,7 @@ from reporting.schema.enums import (
     IssueState,
     UnitStatusCode,
 )
+from reporting.schema.loaders import IssueLog
 from reporting.services import faults, lifecycle
 from reporting.services.lifecycle import Entry, EntryKind
 
@@ -147,10 +148,6 @@ def issue_entry(entry: Entry, viewer: int | None) -> IssueEntry | None:
     )
 
 
-def _ordered(entries: list[Entry]) -> list[Entry]:
-    return sorted(entries, key=lambda e: (e.at, e.created, e.id))
-
-
 @strawberry.type
 class AssetIssue:
     """An issue anyone may see (`loaders.public_issues()`). Counts come from the
@@ -198,11 +195,11 @@ class AssetIssue:
             flagged=issue.needs_review,
         )
 
-    async def _entries(self, info: Info) -> list[Entry]:
+    async def _log(self, info: Info) -> IssueLog:
         return await _loaders(info)["entries_loader"].load(self.issue_pk)
 
     async def _evaluation(self, info: Info) -> lifecycle.Evaluation:
-        return lifecycle.evaluate(await self._entries(info))
+        return (await self._log(info)).evaluation
 
     @strawberry.field
     async def asset(self, info: Info) -> Asset:
@@ -255,7 +252,7 @@ class AssetIssue:
         if not 1 <= first <= MAX_ENTRIES:
             raise GraphQLError(f"first must be from 1 to {MAX_ENTRIES}.")
         viewer = viewer_id(info)
-        shown = (issue_entry(e, viewer) for e in _ordered(await self._entries(info)))
+        shown = (issue_entry(e, viewer) for e in (await self._log(info)).ordered)
         return [entry for entry in shown if entry is not None][:first]
 
     @strawberry.field(description="The viewer's latest live claim on this issue.")
@@ -265,7 +262,7 @@ class AssetIssue:
             return None
         mine = [
             e
-            for e in _ordered(await self._entries(info))
+            for e in (await self._log(info)).ordered
             if e.user_id == viewer and e.kind in (EntryKind.BROKEN, EntryKind.WORKING)
         ]
         return issue_entry(mine[-1], viewer) if mine else None
@@ -314,21 +311,28 @@ class UnitStatus:
 
     async def _can_say(self, info: Info, kind: EntryKind) -> bool:
         """False while the viewer's claim of `kind` on the open issue would be
-        ignored as a repeat (the same check as the write)."""
+        ignored as a repeat (the same check as the write). Worked out once per issue,
+        viewer and kind per request, however many aliases ask: the first board's
+        `now` stands for the request (the boards of one request are milliseconds
+        apart)."""
         user = info.context.user
         if not user or not self.open_issues:
             return True
         loaders = _loaders(info)
-        entries = await loaders["entries_loader"].load(self.open_issues[0].issue_pk)
+        log = await loaders["entries_loader"].load(self.open_issues[0].issue_pk)
         moderator = await viewer_is_moderator(info)
-        return not faults.would_be_repeat(
-            user.pk,
-            first_seen=user.created,
-            moderator=moderator,
-            kind=kind,
-            entries=entries,
-            now=self.now,
-        )
+        # no await from here on: the first alias stores it before the next one looks
+        key = (user.pk, kind)
+        if key not in log.can_say:
+            log.can_say[key] = not faults.would_be_repeat(
+                user.pk,
+                first_seen=user.created,
+                moderator=moderator,
+                kind=kind,
+                entries=log.entries,
+                now=self.now,
+            )
+        return log.can_say[key]
 
     @strawberry.field(description="The viewer's latest claim, team claims included.")
     async def my_last_entry(self, info: Info) -> Optional[IssueEntry]:

@@ -10,8 +10,9 @@ Each loader batches a whole board into a fixed number of queries.
 
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 from typing import Any
 
 from asgiref.sync import sync_to_async
@@ -22,7 +23,7 @@ from operation.models import Asset
 from operation.schema.scalars import visible_units
 from reporting.enums import IssueState, ReportType
 from reporting.models import Issue, Report, Resolution, Vote
-from reporting.services import board, faults
+from reporting.services import board, faults, lifecycle
 from reporting.services.lifecycle import Entry, EntryKind
 
 
@@ -43,10 +44,31 @@ def public_issues() -> QuerySet[Issue]:
 @dataclass(frozen=True)
 class ViewerClaims:
     """One viewer's claims on one unit: the latest live one (team claims included,
-    claims on dismissed issues left out) and when they last sent a live team claim."""
+    claims on dismissed issues left out) and when they last sent a team claim (undone
+    ones included: they count towards one per 12 hours, as in the write)."""
 
     latest: Entry | None = None
     team_claim_at: datetime | None = None
+
+
+@dataclass
+class IssueLog:
+    """One issue's live entries (hold rows included: the rules need them) and what
+    the fields derive from them, worked out once per request however many fields,
+    aliases or objects ask (the loader hands every one the same log)."""
+
+    entries: list[Entry]
+    # (viewer, kind) -> whether that claim would count now (`viewerCanSay…`)
+    can_say: dict[tuple[int, EntryKind], bool] = field(default_factory=dict)
+
+    @cached_property
+    def evaluation(self) -> lifecycle.Evaluation:
+        return lifecycle.evaluate(self.entries)
+
+    @cached_property
+    def ordered(self) -> list[Entry]:
+        """Oldest first."""
+        return sorted(self.entries, key=lambda e: (e.at, e.created, e.id))
 
 
 def _load_moderators(keys: list[int]) -> list[bool]:
@@ -118,7 +140,7 @@ def _viewer_claims(user_id: int, asset_ids: list[int]) -> dict[int, ViewerClaims
         )
     )
     team_claims = dict(
-        Report.available_objects.filter(
+        Report.all_objects.filter(
             reporter_id=user_id,
             asset_id__in=asset_ids,
             issue__isnull=True,
@@ -173,9 +195,9 @@ async def batch_load_moderators(keys: list[int]) -> list[bool]:
     return await sync_to_async(_load_moderators)(keys)
 
 
-async def batch_load_entries(keys: list[uuid.UUID]) -> list[list[Entry]]:
+async def batch_load_entries(keys: list[uuid.UUID]) -> list[IssueLog]:
     loaded = await sync_to_async(board.load_entries)(keys)
-    return [loaded[key] for key in keys]
+    return [IssueLog(loaded[key]) for key in keys]
 
 
 async def batch_load_units(keys: list[int]) -> list[Asset | None]:
@@ -195,7 +217,7 @@ async def batch_load_viewer_claims(
 ReportingContextLoaders: dict[str, DataLoader[Any, Any]] = {
     # user ID -> holds the ASSET_MODERATOR clearance: looked up once per request
     "moderator_loader": DataLoader(load_fn=batch_load_moderators),
-    # issue ID -> its live entries (hold rows included: the rules need them)
+    # issue ID -> IssueLog: its live entries and their evaluation, once per request
     "entries_loader": DataLoader(load_fn=batch_load_entries),
     # asset ID -> the visible unit (station and line joined), or None
     "unit_loader": DataLoader(load_fn=batch_load_units),

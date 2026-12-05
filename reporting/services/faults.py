@@ -10,7 +10,10 @@ the rules of `lifecycle.py`, the `Issue` projection, its `Resolution`, the unit'
 Expected outcomes come back in a `FaultResult` and are never raised. Malformed input
 raises `FaultInputError` (the GraphQL layer turns it into its usual error); a rider
 calling a moderator write raises `PermissionError`. Times are naive Kuala Lumpur, as
-the database stores them (`USE_TZ = False`); `now` defaults to the current time.
+the database stores them (`USE_TZ = False`); `now` defaults to the current time. A
+write that dates rows reads it once its last lock is held, so the times it writes
+follow the order the locks were granted (a "works" that committed while retract all
+waited stays older than its hold row).
 
 The log is append-only: rows are added or retracted (`is_removed`), never rewritten,
 except that combining and merging move reports to another issue or unit. Hold rows
@@ -18,6 +21,7 @@ except that combining and merging move reports to another issue or unit. Hold ro
 reporter; Django admin rows have no reporter, `from_moderator` and `source=ADMIN`.
 """
 
+import hashlib
 import re
 import uuid
 from collections.abc import Callable, Iterable, Sequence
@@ -146,6 +150,20 @@ class RetractAllResult:
     withdrawn: list[uuid.UUID] = field(default_factory=list)
     # (emptied issue, the issue it was combined into)
     combined: list[tuple[uuid.UUID, uuid.UUID]] = field(default_factory=list)
+    # with `expected`: the result was not the one shown, so nothing was kept
+    changed: bool = False
+
+    def digest(self) -> str:
+        """What a confirmation page shows, whatever order the rows came in; the
+        POST passes it back as `retract_all_by_user(expected=...)`."""
+        shown = (
+            self.reports,
+            self.votes,
+            sorted(map(str, self.reopened)),
+            sorted(map(str, self.withdrawn)),
+            sorted((str(a), str(b)) for a, b in self.combined),
+        )
+        return hashlib.sha256(repr(shown).encode()).hexdigest()
 
 
 @dataclass
@@ -836,7 +854,6 @@ def report_problem(
     may be the same one and `is_different_unit` is false). `problem` is required to
     open an issue on a class with several. A note is refused until notes arrive (1b).
     """
-    now = _now(now)
     if (asset_id is None) == (new_unit is None):
         raise FaultInputError("Send exactly one of assetId and newUnit.")
     label_seen = _text(label_seen, "labelSeen")
@@ -862,7 +879,7 @@ def report_problem(
             problem=problem,
             label_seen=label_seen,
             location_hint="",
-            now=now,
+            now=_now(now),
         )
 
 
@@ -881,7 +898,6 @@ def report_working(
     it (product spec 8.1); a moderator's closes it at once, if `seen_last_broken_at`
     still matches (else `CHANGED`). With nothing open, a team-marked unit takes it as
     a team claim for the moderators; any other unit answers `CHANGED`."""
-    now = _now(now)
     if note:
         return FaultResult(error=ERR.NOTE_REJECTED)
     with transaction.atomic():
@@ -893,6 +909,7 @@ def report_working(
         asset = _visible_unit(asset_id)
         if asset is None:
             return FaultResult(error=ERR.UNIT_GONE)
+        now = _now(now)
         _apply_due_close(asset.pk, who.flag_on, now, alert=True)
         issue = _open_issue(asset.pk)
         if issue_id is not None and (issue is None or issue.pk != issue_id):
@@ -942,10 +959,11 @@ def _team_claim(
     who: _Who, asset: Asset, client_key: uuid.UUID | None, now: datetime
 ) -> FaultResult:
     """ "Works" on a team-marked unit with nothing open: a `RESOLUTION` report with no
-    issue for the moderators, once per rider per unit per 12 hours. The mark stays."""
+    issue for the moderators, once per rider per unit per 12 hours, undone claims
+    included (an undo does not buy another claim and alert). The mark stays."""
     if _limit_reached(who, False, now):
         return FaultResult(error=ERR.LIMIT_REACHED, asset_id=asset.pk)
-    recent = Report.available_objects.filter(
+    recent = Report.all_objects.filter(
         reporter_id=who.user_id,
         asset_id=asset.pk,
         issue__isnull=True,
@@ -980,9 +998,9 @@ def retract(
     """Undo (`retractAssetEntry`): the caller's own entry, at most 15 minutes old.
     Retracts it and its issue's automatic closes, holds open an issue that was open
     and would now close, then applies a due close. `UNDO_REFUSED` if the unit would
-    have two open issues. "Not found" and "not yours" answer alike (`CHANGED`); an
-    entry already undone answers as the first undo did."""
-    now = _now(now)
+    have two open issues. "Not found" and "not yours" answer alike (`CHANGED`), and
+    so does an entry a merge or a combine moved while this waited for the unit's
+    lock; an entry already undone answers as the first undo did."""
     kind, pk = parse_entry_id(entry_id)
     if writer.user_id is None:
         raise FaultInputError("Only a signed-in user undoes their own entry.")
@@ -995,6 +1013,9 @@ def retract(
             return _changed()
         asset_id, issue_id = row
         _lock(LOCK_ASSET, asset_id)
+        if _own_entry(kind, pk, writer.user_id) != row:
+            return _changed()
+        now = _now(now)
         model = Report if kind == "r" else Vote
         entry = model.all_objects.get(pk=pk)
         result = FaultResult(
@@ -1051,17 +1072,23 @@ def _own_entry(kind: str, pk: str, user_id: int) -> tuple[int, uuid.UUID | None]
 
 @_fresh_reads
 def retract_all_by_user(
-    user_id: int, *, now: datetime | None = None, dry_run: bool = False
+    user_id: int,
+    *,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    expected: str | None = None,
 ) -> RetractAllResult:
     """Django admin's "retract all and block" (product spec 8.4): block the account,
     retract its reports and votes and the automatic closes on those issues, hold
     open what would close, combine two open issues of a unit into the older one,
     withdraw an issue with no "broken" left, then apply due closes. Never closes an
     issue that still has a "broken". With `dry_run` it reports what it would do and
-    changes nothing. Sends no alerts."""
+    changes nothing. With `expected` (the `digest()` a confirmation page showed) it
+    keeps nothing unless the result has that digest, and sets `changed` if not; the
+    check runs under the locks, which a separate dry run would have released.
+    Sends no alerts."""
     from common.models import User
 
-    now = _now(now)
     result = RetractAllResult()
     with transaction.atomic():
         _lock(LOCK_USER, user_id)
@@ -1076,6 +1103,7 @@ def retract_all_by_user(
         )
         for asset_id in sorted(asset_ids):
             _lock(LOCK_ASSET, asset_id)
+        now = _now(now)
         for asset_id in sorted(asset_ids):
             _apply_due_close(asset_id, flag_on, now)
             mine = reports.filter(asset_id=asset_id)
@@ -1111,7 +1139,8 @@ def retract_all_by_user(
                     result.withdrawn.append(pk)
             result.combined += settled.combined
             _refresh_hidden(asset_id)
-        if dry_run:
+        result.changed = expected is not None and result.digest() != expected
+        if dry_run or result.changed:
             transaction.set_rollback(True)
     return result
 
@@ -1126,12 +1155,12 @@ def merge_units(
     dropping ones the target already has), combines two open issues into the older
     one, holds open what would close, applies a due close, then deletes `source`.
     Sends no alerts."""
-    now = _now(now)
     if source_id == target_id:
         raise FaultInputError("A unit cannot be merged into itself.")
     with transaction.atomic():
         for pk in sorted((source_id, target_id)):
             _lock(LOCK_ASSET, pk)
+        now = _now(now)
         units = Asset.objects.in_bulk([source_id, target_id])
         source, target = units.get(source_id), units.get(target_id)
         if source is None or target is None:
@@ -1192,8 +1221,8 @@ def moderate_issue(
     """Dismiss an open issue (wrong report or duplicate) and/or mark it reviewed
     (`moderateAssetIssue`). A dismissal needs the `last_broken_at` the moderator's
     page showed: a newer "broken", or an issue no longer open, answers `CHANGED`
-    and changes nothing. Moderators and Django admin only."""
-    now = _now(now)
+    and changes nothing; so does an issue a merge moved to another unit while this
+    waited for the unit's lock. Moderators and Django admin only."""
     if dismiss is None and not mark_reviewed:
         raise FaultInputError("Nothing to do.")
     if dismiss is not None and seen_last_broken_at is None:
@@ -1202,11 +1231,14 @@ def moderate_issue(
         who = _start_moderator(writer)
         if isinstance(who, FaultResult):
             return who
-        asset_id = Issue.objects.filter(pk=issue_id).values_list("asset_id", flat=True)
-        if not asset_id:
+        unit = Issue.objects.filter(pk=issue_id).values_list("asset_id", flat=True)
+        asset_id = unit.first()
+        if asset_id is None:
             return _changed()
-        asset_id = asset_id[0]
         _lock(LOCK_ASSET, asset_id)
+        if unit.first() != asset_id:
+            return _changed(issue_id=issue_id)
+        now = _now(now)
         result = FaultResult(outcome=OUT.RECORDED, issue_id=issue_id, asset_id=asset_id)
         if dismiss is not None:
             _apply_due_close(asset_id, who.flag_on, now)
@@ -1391,9 +1423,10 @@ def _report_new_unit(
     client_key: uuid.UUID | None,
     problem: str,
     label_seen: str,
-    now: datetime,
+    now: datetime | None,
 ) -> FaultResult:
-    """Steps 3 to 6 of build notes 5.5, after the replay check."""
+    """Steps 3 to 6 of build notes 5.5, after the replay check. An exact hidden
+    unverified rider unit is reported (and so shown again) instead of adding one."""
     _check_place(unit)
     _lock_station_class(unit.station_id, unit.kind)
     candidates = _candidates(unit)
@@ -1403,18 +1436,24 @@ def _report_new_unit(
         )
     if _problem_code(unit.kind, problem, True) is None:
         return FaultResult(error=ERR.PROBLEM_REQUIRED)
-    if _limit_reached(who, True, now):
-        return FaultResult(error=ERR.LIMIT_REACHED)
     hidden = Asset.objects.filter(
-        station_id=unit.station_id, asset_type=unit.kind, is_hidden=True
+        station_id=unit.station_id,
+        asset_type=unit.kind,
+        is_hidden=True,
+        source=AssetSource.RIDER,
+        is_verified=False,
     ).order_by("pk")
     asset = next((a for a in hidden if _same_details(a, unit)), None)
-    point = transaction.savepoint()
     if asset is not None:
-        # shown again by the report below
         _lock(LOCK_ASSET, asset.pk)
-        asset.refresh_from_db()
-    else:
+        # a merge or a verify may have taken it while this waited
+        asset = hidden.filter(pk=asset.pk).first()
+    now = _now(now)
+    if _limit_reached(who, True, now):
+        return FaultResult(error=ERR.LIMIT_REACHED)
+    point = transaction.savepoint()
+    added = asset is None
+    if asset is None:
         asset = Asset(
             station_id=unit.station_id,
             asset_type=unit.kind,
@@ -1431,7 +1470,6 @@ def _report_new_unit(
         )
         asset.short_description = unit_name_for(asset)
         asset.save()
-    added = asset.pk is not None and not hidden.filter(pk=asset.pk).exists()
     result = _report_broken(
         who,
         asset,
@@ -1458,9 +1496,11 @@ def _report_new_unit(
 def sweep(now: datetime | None = None) -> int:
     """Close every quiet one-report issue whose 72-hour close is due, one issue per
     transaction under its asset lock, re-read and re-evaluated before writing.
-    Idempotent. Closes nothing while the flag is off. Returns how many it closed;
-    the moderators get one summary of the lifts among them."""
+    Idempotent. Closes nothing while the flag is off (read once per run). Returns
+    how many it closed; the moderators get one summary of the lifts among them."""
     now = _now(now)
+    if not assets_enabled():
+        return 0
     due = Issue.objects.filter(
         severity=IssueSeverity.BLOCKS_USE,
         state=IssueState.FIX_REPORTED,
@@ -1471,7 +1511,7 @@ def sweep(now: datetime | None = None) -> int:
     for asset_id in list(due):
         with transaction.atomic():
             _lock(LOCK_ASSET, asset_id)
-            if issue_id := _apply_due_close(asset_id, assets_enabled(), now):
+            if issue_id := _apply_due_close(asset_id, True, now):
                 closed.append(issue_id)
     if closed:
         transaction.on_commit(

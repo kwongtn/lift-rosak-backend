@@ -15,7 +15,7 @@
 {% endblock %}
 
 {% block content %}
-<p>Dismiss these open issues? Riders will see them as dismissed. If a newer "broken" arrives before you confirm, the issue is left open and you are told.</p>
+<p>Dismiss these open issues? Riders will no longer see them. If a newer "broken" arrives before you confirm, the issue is left open and you are told.</p>
 {% if skipped %}<p>{{ skipped }} selected issue{{ skipped|pluralize }} not open: left out.</p>{% endif %}
 <table>
 <thead><tr><th>Issue</th><th>Unit</th><th>State</th><th>Riders</th><th>Opened</th><th>Last "broken" (as shown)</th></tr></thead>

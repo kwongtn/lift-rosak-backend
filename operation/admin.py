@@ -52,7 +52,8 @@ class AssetToReviewFilter(SimpleListFilter):
 
     def queryset(self, request: HttpRequest, queryset: QuerySet[Any]) -> QuerySet[Any]:
         if self.value() == "unverified":
-            return queryset.filter(is_verified=False)
+            # hidden ones (withdrawn, nothing left to check) are not listed
+            return queryset.filter(is_verified=False, is_hidden=False)
         if self.value() == "team_mark":
             now = timezone.now()
             old = now - timedelta(days=TEAM_MARK_REVIEW_DAYS)
@@ -78,6 +79,8 @@ class AssetAdminForm(forms.ModelForm):
             asset.status_changed_at = timezone.now()
         if asset.status == AssetStatus.IN_OPERATION:
             asset.status_expected_back_on = None
+        else:
+            asset.is_hidden = False  # a marked unit is never hidden: riders see it
         # A name typed in the same edit wins.
         if (
             asset.source != AssetSource.TEAM
