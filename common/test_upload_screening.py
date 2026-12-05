@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import requests
+from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
@@ -54,6 +55,7 @@ STORAGE_URL = "storages.backends.s3boto3.S3Boto3Storage.url"
 STAGED_URL = "https://storage.example.com/temporary_media/x.jpg"
 
 S = TemporaryMediaStatus
+QUEUED = "screening_queued"  # metadata marker: the signal queued screening
 PUBLISHABLE = (S.CLEARED, S.TRUSTED_CLEARED, S.OVERRIDE_CLEARED)
 NOT_PUBLISHABLE = tuple(s for s in S if s not in PUBLISHABLE)
 
@@ -515,12 +517,12 @@ class CleanupRetriesOnlyClearedTests(NoBrokerTestCase):
 
         self.assertEqual(self._dispatched(), retried)
 
-    def test_a_recently_changed_cleared_row_waits_but_an_admin_release_does_not(self):
-        released = self._row(S.OVERRIDE_CLEARED, age=timedelta(seconds=5))
-        self._row(S.CLEARED, age=timedelta(seconds=5))
-        self._row(S.TRUSTED_CLEARED, age=timedelta(seconds=5))
+    def test_a_recently_changed_cleared_row_waits_an_admin_release_included(self):
+        # A conversion may still be running: two runs would both post to Discord.
+        for status in PUBLISHABLE:
+            self._row(status, age=timedelta(seconds=5))
 
-        self.assertEqual(self._dispatched(), {released.id})
+        self.assertEqual(self._dispatched(), set())
 
     def test_retries_stop_at_five_failures(self):
         for status in PUBLISHABLE:
@@ -548,6 +550,123 @@ class CleanupRetriesOnlyClearedTests(NoBrokerTestCase):
             set(TemporaryMedia.objects.values_list("id", flat=True)),
             {marked, recent},
         )
+
+
+class ReleaseIsConvertedOnceTests(NoBrokerTestCase):
+    """`/approve` queues the conversion itself, and the cleanup leaves the row alone
+    for 5 minutes, so it never queues a second conversion while the first may still
+    be posting to Discord. (An admin release: `TemporaryMediaAdminTests`.)"""
+
+    def setUp(self):
+        super().setUp()
+        FeatureFlag.objects.update_or_create(
+            name=FeatureFlagType.IMAGE_UPLOAD, defaults={"enabled": True}
+        )
+        old = now() - timedelta(minutes=10)
+        self.held = self._set(
+            self._staged(S.AWAITING_REVIEW, telegram_message_id=5, telegram_chat_id=-1),
+            created=old,
+            modified=old,
+        )
+
+    def _cleanup_dispatches(self) -> list:
+        self.convert_dispatch.reset_mock()
+        cleanup_temporary_media_task.apply()
+        return [
+            c.kwargs["kwargs"]["temporary_media_id"]
+            for c in self.convert_dispatch.call_args_list
+        ]
+
+    def test_approve_queues_one_conversion_and_the_cleanup_waits(self):
+        from telegram_provider import handlers
+
+        User.objects.create(firebase_id="screening-admin", telegram_id="777")
+        message = MagicMock(name="message")
+        message.from_user.id = 777
+        message.reply_to_message.message_id = 5
+        message.reply_to_message.chat.id = -1
+        message.reply_html = AsyncMock()
+
+        with patch("rosak.permissions.has_admin_claim", AsyncMock(return_value=True)):
+            async_to_sync(handlers.approve)(MagicMock(message=message), MagicMock())
+
+        self.held.refresh_from_db()
+        self.assertEqual(self.held.status, S.OVERRIDE_CLEARED)
+        self.assertGreater(self.held.modified, now() - timedelta(minutes=1))
+        self.convert_dispatch.assert_called_once_with(
+            kwargs={"temporary_media_id": self.held.id}
+        )
+        self.assertEqual(self._cleanup_dispatches(), [])
+
+
+class LostScreeningIsRequeuedTests(NoBrokerTestCase):
+    """A screening task lost to a broker restart or a killed worker is queued again;
+    rows from before the marker existed never are."""
+
+    def setUp(self):
+        super().setUp()
+        FeatureFlag.objects.update_or_create(
+            name=FeatureFlagType.IMAGE_UPLOAD, defaults={"enabled": True}
+        )
+
+    def _pending(self, *, age=timedelta(minutes=10), fail_count=0, marked=True):
+        row = self._staged()  # the signal queues it for screening
+        metadata = {k: v for k, v in row.metadata.items() if marked or k != QUEUED}
+        old = now() - age
+        return self._set(
+            row, metadata=metadata, created=old, modified=old, fail_count=fail_count
+        )
+
+    def _requeued(self) -> list:
+        self.nsfw_dispatch.reset_mock()
+        cleanup_temporary_media_task.apply()
+        return [
+            c.kwargs["kwargs"]["temporary_media_id"]
+            for c in self.nsfw_dispatch.call_args_list
+        ]
+
+    def test_the_signal_marks_only_the_rows_it_queues_for_screening(self):
+        self._trust(self.other)
+        with self.captureOnCommitCallbacks(execute=True):
+            queued = self._staged()
+            held = self._staged(S.AWAITING_REVIEW)
+            trusted = self._staged(uploader=self.other)
+
+        self.nsfw_dispatch.assert_called_once_with(
+            kwargs={"temporary_media_id": queued.id}
+        )
+        for row, marked in ((queued, True), (held, False), (trusted, False)):
+            row.refresh_from_db()
+            self.assertEqual(row.metadata.get(QUEUED), marked or None)
+
+    def test_a_marked_row_left_pending_for_five_minutes_is_requeued(self):
+        lost = self._pending()
+
+        self.assertEqual(self._requeued(), [lost.id])
+
+        lost.refresh_from_db()
+        self.assertEqual(lost.status, S.PENDING)
+        self.assertEqual(lost.fail_count, 1)
+        # The re-queue counts as a change: the next minute's run waits again.
+        self.assertEqual(self._requeued(), [])
+
+    def test_fresh_unmarked_exhausted_and_screened_rows_are_not_requeued(self):
+        rows = {
+            "fresh": (self._pending(age=timedelta(minutes=2)), 0),
+            "old backlog, no marker": (
+                self._pending(marked=False, age=timedelta(days=90)),
+                0,
+            ),
+            "exhausted": (self._pending(fail_count=5), 5),
+            "screened": (self._set(self._pending(), status=S.CLEARED), 0),
+        }
+
+        self.assertEqual(self._requeued(), [])
+
+        for label, (row, fail_count) in rows.items():
+            with self.subTest(label):
+                row.refresh_from_db()
+                self.assertEqual(row.fail_count, fail_count)
 
 
 class IncidentUploadTests(NoBrokerTestCase):
@@ -713,6 +832,10 @@ class TemporaryMediaAdminTests(NoBrokerTestCase):
         self.assertEqual(response.status_code, 302)
         self.held.refresh_from_db()
         self.assertEqual(self.held.status, S.OVERRIDE_CLEARED)
+        # The save set `modified`: the cleanup converts it after 5 minutes.
+        cleanup_temporary_media_task.apply()
+        self.convert_dispatch.assert_not_called()
+        self._set(self.held, modified=now() - timedelta(minutes=6))
         cleanup_temporary_media_task.apply()
         self.convert_dispatch.assert_called_once_with(
             kwargs={"temporary_media_id": self.held.id}

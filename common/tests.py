@@ -290,6 +290,10 @@ class CleanupTemporaryMediaTaskTests(TestCase):
         override_cleared = self._create_temporary_media(
             TemporaryMediaStatus.OVERRIDE_CLEARED,
         )
+        # Released 10 minutes ago: the cleanup leaves a fresh release to /approve.
+        TemporaryMedia.objects.filter(id=override_cleared.id).update(
+            modified=now() - timedelta(minutes=10)
+        )
         old_to_delete = self._create_temporary_media(
             TemporaryMediaStatus.TO_DELETE,
             created_delta=timedelta(days=31),
@@ -2369,6 +2373,10 @@ class TemporaryMediaReviewHoldAndCleanupTests(TestCase):
     def test_override_cleared_converts(self):
         temp_media = self._create_temporary_media(
             TemporaryMediaStatus.OVERRIDE_CLEARED,
+        )
+        # Released 10 minutes ago: the cleanup leaves a fresh release to /approve.
+        TemporaryMedia.objects.filter(id=temp_media.id).update(
+            modified=now() - timedelta(minutes=10)
         )
 
         with patch(TASK_APPLY_ASYNC) as mock_task_apply:

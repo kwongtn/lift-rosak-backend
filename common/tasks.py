@@ -6,7 +6,7 @@ from discord_webhook import DiscordEmbed, DiscordWebhook
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import F
 from django.utils.timezone import now
 from PIL import ExifTags, Image, Jpeg2KImagePlugin, JpegImagePlugin, TiffImagePlugin
 from pillow_heif import register_heif_opener
@@ -37,6 +37,13 @@ NSFW_CHECK_TIMEOUT_SECONDS = 30
 CONVERT_HTTP_TIMEOUT_SECONDS = 60
 # TemporaryMedia.metadata key: never purge this row (see cleanup_temporary_media_task).
 KEEP_FOR_TAKEDOWN = "keep_for_takedown"
+# TemporaryMedia.metadata key: the post_save signal queued screening for this row, so
+# the cleanup may queue it again if it is still PENDING (the task was lost).
+SCREENING_QUEUED = "screening_queued"
+# A row changed this recently may still have a task queued or running.
+CLEANUP_RETRY_AFTER = datetime.timedelta(minutes=5)
+# Cleanup re-queues of a row (conversion and screening share the count).
+CLEANUP_MAX_RETRIES = 5
 
 
 def withdraw_upload(temp_media) -> None:
@@ -389,25 +396,41 @@ def cleanup_temporary_media_task(self, *args, **kwargs):
     if not should_upload_media():
         return
 
-    # Only screened rows are retried; PENDING waits for the classifier or an admin.
-    # A cleared row untouched for 5 minutes is not queued or running any more; an
-    # admin release (OVERRIDE_CLEARED) goes at once.
+    stale = now() - CLEANUP_RETRY_AFTER
+
+    # Only screened rows are converted. One untouched for 5 minutes is not queued
+    # or running any more, an admin release included: `/approve` queues its own
+    # conversion, and a second run at once would post to Discord twice.
     for temp_media in TemporaryMedia.objects.filter(
-        Q(status=TemporaryMediaStatus.OVERRIDE_CLEARED)
-        | Q(
-            status__in=[
-                TemporaryMediaStatus.CLEARED,
-                TemporaryMediaStatus.TRUSTED_CLEARED,
-            ],
-            modified__lt=now() - datetime.timedelta(minutes=5),
-        ),
-        fail_count__lt=5,
+        status__in=PUBLISHABLE_STATUSES,
+        modified__lt=stale,
+        fail_count__lt=CLEANUP_MAX_RETRIES,
     ):
         convert_temporary_media_to_media_task.apply_async(
             kwargs={
                 "temporary_media_id": temp_media.id,
             }
         )
+
+    # A screening task lost to a broker restart or a killed worker leaves its row
+    # PENDING for good. Only rows the signal marked are queued again: rows from
+    # before the marker were never meant to be screened by this path.
+    for temp_media_id in TemporaryMedia.objects.filter(
+        status=TemporaryMediaStatus.PENDING,
+        metadata__contains={SCREENING_QUEUED: True},
+        modified__lt=stale,
+        fail_count__lt=CLEANUP_MAX_RETRIES,
+    ).values_list("id", flat=True):
+        # Conditional, and it sets `modified`: an overlapping run, or the next
+        # minute's, does not queue it again.
+        if TemporaryMedia.objects.filter(
+            id=temp_media_id,
+            status=TemporaryMediaStatus.PENDING,
+            modified__lt=stale,
+        ).update(fail_count=F("fail_count") + 1, modified=now()):
+            check_temporary_media_nsfw.apply_async(
+                kwargs={"temporary_media_id": temp_media_id}
+            )
 
     # A row marked KEEP_FOR_TAKEDOWN holds the only reference to a Discord copy that
     # never became a Media, which a later takedown needs, so it stays.

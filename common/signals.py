@@ -8,6 +8,7 @@ from common.enums import ClearanceType, TemporaryMediaStatus, TemporaryMediaType
 from common.models import Media, TemporaryMedia
 from common.schema.loaders import linked_media
 from common.tasks import (
+    SCREENING_QUEUED,
     check_temporary_media_nsfw,
     convert_temporary_media_to_media_task,
     withdraw_upload,
@@ -41,6 +42,9 @@ def convert_temporary_media_to_media(
 
     elif instance.status == TemporaryMediaStatus.PENDING:
         # Screening only: the classifier queues convert when it clears the upload.
+        # The marker lets the cleanup queue screening again if this task is lost.
+        instance.metadata[SCREENING_QUEUED] = True
+        instance.save(update_fields=["metadata"])
         transaction.on_commit(
             lambda: check_temporary_media_nsfw.apply_async(kwargs=task_kwargs)
         )

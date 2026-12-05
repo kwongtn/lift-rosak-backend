@@ -307,6 +307,32 @@ class SentryScrubberTests(SimpleTestCase):
         self.assertNotEqual(headers["Authorization"], "Bearer abc")
         self.assertEqual(headers["User-Agent"], "kept")
 
+    def test_frame_locals_are_scrubbed_at_any_depth(self):
+        # A classifier network error is logged with logger.exception: the frames of
+        # the task and of requests carry the RapidAPI key inside a headers dict.
+        frame_vars = {
+            "headers": {"X-RapidAPI-Key": "rapid-key", "X-RapidAPI-Host": "kept"},
+            "kwargs": {"headers": {"X-RapidAPI-Key": "rapid-key"}, "timeout": 30},
+            "secret_token": SECRET,
+            "temporary_media_id": 7,
+        }
+        event = {
+            "exception": {
+                "values": [{"stacktrace": {"frames": [{"vars": frame_vars}]}}]
+            }
+        }
+
+        rosak_sentry.event_scrubber.scrub_event(event)
+
+        self.assertNotEqual(frame_vars["headers"]["X-RapidAPI-Key"], "rapid-key")
+        self.assertNotEqual(
+            frame_vars["kwargs"]["headers"]["X-RapidAPI-Key"], "rapid-key"
+        )
+        self.assertNotEqual(frame_vars["secret_token"], SECRET)
+        self.assertEqual(frame_vars["headers"]["X-RapidAPI-Host"], "kept")
+        self.assertEqual(frame_vars["kwargs"]["timeout"], 30)
+        self.assertEqual(frame_vars["temporary_media_id"], 7)
+
 
 def _update(
     text: str | None,
