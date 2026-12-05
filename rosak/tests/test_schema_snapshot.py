@@ -63,6 +63,10 @@ is never the cheap way to keep a client working:
   and the web app never selected it (the Station Assets section reads
   ``Line.stations[].assets``, i.e. ``Station.assets``). An alias would keep a
   plural field that can only ever fail, so it is a plain removal.
+* **2026-12-05 (``Asset.officialid``).** ``String!`` became ``String``. The
+  column is nullable, so one unit without an official ID failed every station and
+  line query that selected the field. There is nothing to alias: a client has to
+  handle the null.
 
 They are accepted as a SUBSET check, not an equality check, because the
 allowlist has a shelf life: once this wave is committed, ``HEAD`` carries the
@@ -105,11 +109,12 @@ from rosak.schema import schema
 
 SNAPSHOT_PATH = Path(__file__).resolve().parent / "snapshots" / "schema.graphql"
 
-# The deliberate, documented breaking delta: SIXTEEN entries — six un-aliased
+# The deliberate, documented breaking delta: SEVENTEEN entries — six un-aliased
 # renames/removals from the two earlier waves, the nine vote mutations that now
-# acknowledge with the new vote state instead of a bare ``ok``, and the plural
-# ``Asset.stations`` that gave way to ``Asset.station``. See the module
-# docstring for why each is right and why none may be re-aliased.
+# acknowledge with the new vote state instead of a bare ``ok``, the plural
+# ``Asset.stations`` that gave way to ``Asset.station``, and the now-nullable
+# ``Asset.officialid``. See the module docstring for why each is right and why
+# none may be re-aliased.
 EXPECTED_ACCEPTED_BREAKING_CHANGES = {
     # 2026-09-30, occurred_at: the queue's window filters.
     "Query.socialMediaLinks arg createdAfter was removed.",
@@ -131,13 +136,15 @@ EXPECTED_ACCEPTED_BREAKING_CHANGES = {
     "Mutation.removeSocialMediaLinkVote changed type from GenericMutationReturn! to VoteMutationPayload!.",
     # 2026-10-22, Asset.station: the plural field failed for every asset (one FK).
     "Asset.stations was removed.",
+    # 2026-12-05, Asset.officialid: a nullable column typed as non-null.
+    "Asset.officialid changed type from String! to String.",
 }
 
 #: ``EXPECTED_ACCEPTED_BREAKING_CHANGES``'s exact size. Pinned so the allowlist
 #: cannot be widened to swallow a delta nobody has read: an unlisted extra
 #: entry fails here first, with a legible reason, rather than quietly
 #: authorising whatever the next wave breaks.
-EXPECTED_ACCEPTED_BREAKING_CHANGE_COUNT = 16
+EXPECTED_ACCEPTED_BREAKING_CHANGE_COUNT = 17
 
 #: The nine vote mutations the vote-acknowledgement wave retyped, in the order
 #: the docstring lists them (incident, chronology, social-media link × up/down/
@@ -169,7 +176,7 @@ _REMOVED_ARG = re.compile(
 )
 _CHANGED_TYPE = re.compile(
     r"^(?P<owner>[A-Za-z_]\w*)\.(?P<field>\w+) changed type from "
-    r"(?P<old_type>[A-Za-z_]\w*)! to (?P<new_type>[A-Za-z_]\w*)!\.$"
+    r"(?P<old_type>[A-Za-z_]\w*)! to (?P<new_type>[A-Za-z_]\w*!?)\.$"
 )
 
 
@@ -345,6 +352,9 @@ class TestSchemaSnapshot(TestCase):
             ),
         )
 
+        # --- 2026-12-05: Asset.officialid is nullable, like its column ---
+        self.assertEqual(str(asset_fields["officialid"].type), "String")
+
         # Every entry in, every entry accounted for — so the allowlist cannot
         # quietly grow to cover a delta nobody has looked at.
         self.assertEqual(
@@ -405,12 +415,12 @@ class TestSchemaSnapshot(TestCase):
                     msg=(
                         f"{description!r} is allowlisted but "
                         f"{type_name}.{match.group('field')} no longer exists. "
-                        "The mutation was renamed or removed, so the entry is stale."
+                        "The field was renamed or removed, so the entry is stale."
                     ),
                 )
                 self.assertEqual(
                     str(graphql_type.fields[match.group("field")].type),
-                    f"{match.group('new_type')}!",
+                    match.group("new_type"),
                     msg=(
                         f"{description!r} is allowlisted but "
                         f"{type_name}.{match.group('field')} is "
@@ -492,7 +502,8 @@ class TestSchemaSnapshot(TestCase):
                 "(the occurred_at window filters, the link-tree thread "
                 "fields/argument renames — all shipped un-aliased — the nine "
                 "vote mutations retyped to acknowledge with the new vote state, "
-                "and Asset.stations replaced by Asset.station). "
+                "Asset.stations replaced by Asset.station, and "
+                "Asset.officialid made nullable). "
                 "Either restore the removed surface, or accept the new delta "
                 "deliberately by naming it in "
                 "EXPECTED_ACCEPTED_BREAKING_CHANGES, bumping "
