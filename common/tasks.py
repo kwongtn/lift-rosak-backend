@@ -133,7 +133,8 @@ def check_temporary_media_nsfw(self, *, temporary_media_id: str | int):
         ):
             raise ValueError(f"unusable score {nsfw_probability!r}")
     except Exception as e:
-        logger.exception("NSFW check failed for %s; holding it", temp_media.id)
+        # No traceback: the frames of a failed send hold the request, key included.
+        logger.error("NSFW check failed for %s; holding it: %r", temp_media.id, e)
         _record_screening(temp_media, hold, f"NSFW check failed: {e!r}"[:300])
         return
 
@@ -401,16 +402,21 @@ def cleanup_temporary_media_task(self, *args, **kwargs):
     # Only screened rows are converted. One untouched for 5 minutes is not queued
     # or running any more, an admin release included: `/approve` queues its own
     # conversion, and a second run at once would post to Discord twice.
-    for temp_media in TemporaryMedia.objects.filter(
+    for temp_media_id in TemporaryMedia.objects.filter(
         status__in=PUBLISHABLE_STATUSES,
         modified__lt=stale,
         fail_count__lt=CLEANUP_MAX_RETRIES,
-    ):
-        convert_temporary_media_to_media_task.apply_async(
-            kwargs={
-                "temporary_media_id": temp_media.id,
-            }
-        )
+    ).values_list("id", flat=True):
+        # Conditional, and it sets `modified`: while the worker is backlogged, the
+        # next minute's run does not queue another conversion of the same row.
+        if TemporaryMedia.objects.filter(
+            id=temp_media_id,
+            status__in=PUBLISHABLE_STATUSES,
+            modified__lt=stale,
+        ).update(modified=now()):
+            convert_temporary_media_to_media_task.apply_async(
+                kwargs={"temporary_media_id": temp_media_id}
+            )
 
     # A screening task lost to a broker restart or a killed worker leaves its row
     # PENDING for good. Only rows the signal marked are queued again: rows from

@@ -651,7 +651,11 @@ class SpottingUploadTests(SpottingPhotoTestCase):
             ("just deleted", deleted.id),
         ):
             with self.subTest(label):
-                self.assertEqual(self._post(related_id).status_code, 404)
+                response = self._post(related_id)
+
+                self.assertEqual(response.status_code, 404)
+                # The web drops a queued photo only on a 404 with no body.
+                self.assertEqual(response.content, b"")
                 self.assertFalse(TemporaryMedia.objects.exists())
 
     def test_the_reporters_upload_records_the_event_id(self):

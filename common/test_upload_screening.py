@@ -293,6 +293,17 @@ class NsfwCheckTests(NoBrokerTestCase):
                 self.assertNotIn("nsfw_probability", temp_media.metadata)
                 self.convert_dispatch.assert_not_called()
 
+    def test_a_failed_check_is_logged_without_its_frames(self):
+        # A send that fails half way holds the request bytes, the RapidAPI key
+        # included, in frame locals that Sentry would capture with a traceback.
+        temp_media = self._pending()
+
+        with self.assertLogs("common.tasks", "ERROR") as logs:
+            self._classify(temp_media, side_effect=requests.ConnectionError("reset"))
+
+        self.assertIsNone(logs.records[0].exc_info)
+        self.assertEqual(temp_media.status, S.AWAITING_REVIEW)
+
     def test_an_unconfigured_classifier_holds_without_calling(self):
         for setting in ("RAPID_API_KEY", "RAPID_API_NSFW_TEST_URL"):
             with self.subTest(setting), override_settings(**{setting: ""}):
@@ -524,6 +535,13 @@ class CleanupRetriesOnlyClearedTests(NoBrokerTestCase):
 
         self.assertEqual(self._dispatched(), set())
 
+    def test_a_row_the_cleanup_queued_waits_for_the_next_five_minutes(self):
+        # A backlogged worker must not get another conversion of it every minute.
+        rows = {self._row(status).id for status in PUBLISHABLE}
+
+        self.assertEqual(self._dispatched(), rows)
+        self.assertEqual(self._dispatched(), set())
+
     def test_retries_stop_at_five_failures(self):
         for status in PUBLISHABLE:
             self._row(status, fail_count=5)
@@ -717,6 +735,8 @@ class IncidentUploadTests(NoBrokerTestCase):
                 response = self._post(self.author, related_id)
 
                 self.assertEqual(response.status_code, 404)
+                # The web drops a queued photo only on a 404 with no body.
+                self.assertEqual(response.content, b"")
                 self.assertFalse(TemporaryMedia.objects.exists())
 
     def test_the_author_upload_is_screened_as_before(self):
