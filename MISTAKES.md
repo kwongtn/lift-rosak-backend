@@ -94,6 +94,27 @@
 **Fix**: Both lookups also filter `payload.message.chat.id` on the update's chat. Tests: `ProvenanceIsChatScopedTests` in `telegram_provider/test_media_reply.py`. (uncommitted)
 **Prevention**: Every lookup by Telegram message id filters the chat id too.
 
+### [2026-12-05] rosak / common: the RapidAPI key could reach Sentry
+
+**Problem**: A classifier network error is logged with `logger.exception`, so Sentry receives the frame locals of the task and of `requests`, where `headers` holds `X-RapidAPI-Key`.
+**Root Cause**: The `EventScrubber` in `rosak/sentry.py` was not recursive, and it matches key names only: `headers` is not a denied name, so the dict inside it was sent as is. `x-rapidapi-key` and `secret_token` were not on the denylist either.
+**Fix**: The scrubber is `recursive=True` and denies `x-rapidapi-key` and `secret_token`, on top of Sentry's defaults and the webhook header; `send_default_pii` is unchanged. Test: `SentryScrubberTests.test_frame_locals_are_scrubbed_at_any_depth`. (uncommitted)
+**Prevention**: Treat every `logger.exception` as a Sentry upload of the frame locals. When a secret is passed around under a new name, add the name to the denylist.
+
+### [2026-12-05] common: a lost screening task left an upload PENDING for good
+
+**Problem**: An untrusted upload is screened by one task queued on commit. If that task is lost (broker restart, killed worker), the row stays `PENDING`, nothing re-drives it and nothing says so.
+**Root Cause**: The cleanup never re-drives `PENDING` on purpose: the old backlog of `PENDING` rows was never meant to be screened by this path, and nothing told a lost task's row from that backlog.
+**Fix**: The post_save signal marks the rows it queues for screening (`metadata["screening_queued"]`). The minute cleanup queues screening again for a marked `PENDING` row unchanged for 5 minutes, after a conditional update that bumps `fail_count` and `modified`, so at most every 5 minutes and at most 5 times. Unmarked rows are never re-driven. Tests: `LostScreeningIsRequeuedTests` in `common/test_upload_screening.py`. (uncommitted)
+**Prevention**: A task queued once on commit needs a recovery path, and a marker that limits recovery to rows the new code queued.
+
+### [2026-12-05] common: a released upload could be posted to Discord twice
+
+**Problem**: Telegram `/approve` sets `OVERRIDE_CLEARED` and queues convert at once, and the minute cleanup also queued convert for every `OVERRIDE_CLEARED` row at once. Two overlapping runs both saw `uploaded_discord=False` and both posted.
+**Root Cause**: The cleanup's 5-minute `modified` guard, which skips a row whose task may still be running, was left off `OVERRIDE_CLEARED` so that an admin release would go at once.
+**Fix**: The guard covers every publishable status. `/approve` and a Django admin release both save the row, which sets `modified`. An admin release is now converted by the cleanup 5 to 6 minutes later. Tests: `ReleaseIsConvertedOnceTests`; `TemporaryMediaAdminTests.test_an_admin_releases_a_held_upload` and two cleanup tests in `common/tests.py` now age the release first. (uncommitted)
+**Prevention**: A retry loop skips every row that another path may have just queued. A path that changes such a row saves it, so `modified` moves.
+
 ### [2026-10-24] incident / common: an aware client datetime never equals a stored naive one, and the operator CLI read UTC days
 
 **Problem**: A sweep that anchors every timing to Kuala Lumpur time (`USE_TZ = False`, `TIME_ZONE = "Asia/Kuala_Lumpur"`) found four backend defects:
