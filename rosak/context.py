@@ -35,6 +35,11 @@ except ImportError:
     OperationContextLoaders = None
 
 try:
+    from reporting.schema.loaders import ReportingContextLoaders
+except ImportError:
+    ReportingContextLoaders = None
+
+try:
     from spotting.schema.loaders import SpottingContextLoaders
 except ImportError:
     SpottingContextLoaders = None
@@ -46,6 +51,8 @@ if IncidentContextLoaders is not None:
     ContextLoaders["incident"] = IncidentContextLoaders
 if OperationContextLoaders is not None:
     ContextLoaders["operation"] = OperationContextLoaders
+if ReportingContextLoaders is not None:
+    ContextLoaders["reporting"] = ReportingContextLoaders
 if SpottingContextLoaders is not None:
     ContextLoaders["spotting"] = SpottingContextLoaders
 

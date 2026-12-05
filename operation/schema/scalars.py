@@ -1,9 +1,9 @@
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Annotated, List, Optional
+from typing import TYPE_CHECKING, Annotated, Any, List, Optional
 
 import strawberry
 import strawberry_django
-from django.db.models import Q, Subquery
+from django.db.models import Q, QuerySet, Subquery
 from strawberry.types import Info
 
 from chartography import models as chartography_models
@@ -14,7 +14,7 @@ from generic.schema.scalars import GeoPoint
 from incident.enums import PassengerStatus
 from operation import models
 from operation import models as operation_models
-from operation.enums import VehicleStatus
+from operation.enums import StationLevel, VehicleStatus
 from operation.schema.types import LineVehicleSpottingTrend, VehicleSpottingTrend
 from spotting import models as spotting_models
 from spotting.enums import SpottingEventType
@@ -253,6 +253,20 @@ class Line:
         )
 
 
+strawberry.enum(StationLevel)
+
+
+def visible_units(
+    queryset: Optional[QuerySet[models.Asset]] = None,
+) -> QuerySet[models.Asset]:
+    """The units anyone may see: all but hidden ones (an unverified rider unit with
+    no issue other than dismissed ones and no team mark; the fault services set
+    `is_hidden`). The one filter behind the `Asset` type and every equipment-fault
+    resolver, so no path lists a hidden unit."""
+    units = models.Asset.objects.all() if queryset is None else queryset
+    return units.filter(is_hidden=False)
+
+
 @strawberry_django.type(models.Asset)
 class Asset:
     id: strawberry.auto
@@ -262,6 +276,23 @@ class Asset:
     short_description: str
     long_description: str
     station: "Station"
+    # Details that tell units apart (product spec 6.3); empty or null: not known.
+    line_id: Optional[strawberry.ID]
+    levels: List[StationLevel]  # by hand: an ArrayField would show as [String!]!
+    floor_labels: List[str]
+    platforms: List[str]
+    entrance: str
+    going_up: Optional[bool]
+    inside_gates: Optional[bool]
+    is_verified: bool
+    source: strawberry.auto
+
+    @classmethod
+    def get_queryset(
+        cls, queryset: QuerySet[models.Asset], info: Info, **kwargs: Any
+    ) -> QuerySet[models.Asset]:
+        # Root `assets`, `Station.assets` and the line page's `stations { assets }`.
+        return visible_units(queryset)
 
 
 @strawberry_django.type(models.VehicleType)
