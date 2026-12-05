@@ -66,6 +66,17 @@ def _jpeg() -> bytes:
     return buffer.getvalue()
 
 
+def _two_frames(image_format: str) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (3, 2), color="blue").save(
+        buffer,
+        format=image_format,
+        save_all=True,
+        append_images=[Image.new("RGB", (3, 2), color="red")],
+    )
+    return buffer.getvalue()
+
+
 class NoBrokerTestCase(TestCase):
     """Mocks both task dispatches for every test; the mocks record what was sent."""
 
@@ -217,16 +228,30 @@ class MissingRowTests(NoBrokerTestCase):
     RAPID_API_NSFW_TEST_URL="https://classifier.example.com/nsfw",
 )
 class NsfwCheckTests(NoBrokerTestCase):
-    def _classify(self, temp_media, *, body=None, status_code=200, side_effect=None):
-        """Run the check with the classifier mocked; the mock of `requests.post`."""
+    def _classify(
+        self, temp_media, *, body=None, status_code=200, side_effect=None, staged=None
+    ):
+        """Run the check with storage and the classifier mocked; the `requests.post`
+        mock. `staged` is the stored file's bytes, or the error reading it raises."""
         response = MagicMock(status_code=status_code)
         if isinstance(body, Exception):
             response.json.side_effect = body
         else:
             response.json.return_value = body
-        with patch(
-            "common.tasks.requests.post", return_value=response, side_effect=side_effect
-        ) as post:
+        staged = _jpeg() if staged is None else staged
+        opened = (
+            {"side_effect": staged}
+            if isinstance(staged, Exception)
+            else {"return_value": io.BytesIO(staged)}
+        )
+        with (
+            patch("storages.backends.s3boto3.S3Boto3Storage.open", **opened),
+            patch(
+                "common.tasks.requests.post",
+                return_value=response,
+                side_effect=side_effect,
+            ) as post,
+        ):
             result = check_temporary_media_nsfw.apply(
                 kwargs={"temporary_media_id": temp_media.id}
             )
@@ -323,6 +348,48 @@ class NsfwCheckTests(NoBrokerTestCase):
         post.assert_not_called()
         self.assertEqual(temp_media.status, S.AWAITING_REVIEW)
         self.convert_dispatch.assert_not_called()
+
+    def test_an_animated_image_is_held_without_calling(self):
+        for image_format in ("GIF", "PNG", "WEBP"):
+            with self.subTest(image_format):
+                temp_media = self._pending()
+
+                post = self._classify(
+                    temp_media,
+                    body={"NSFW_Prob": 0.1},
+                    staged=_two_frames(image_format),
+                )
+
+                post.assert_not_called()
+                self.assertEqual(temp_media.status, S.AWAITING_REVIEW)
+                self.assertIn("animated", temp_media.metadata["review_reason"])
+                self.convert_dispatch.assert_not_called()
+
+    def test_a_file_that_cannot_be_read_as_an_image_is_held_without_calling(self):
+        # A web upload carries no MIME type, so a video arrives like this.
+        for staged in (b"\x00\x00\x00\x18ftypmp42 not an image", OSError("storage")):
+            with self.subTest(staged=staged):
+                temp_media = self._pending()
+
+                post = self._classify(
+                    temp_media, body={"NSFW_Prob": 0.1}, staged=staged
+                )
+
+                post.assert_not_called()
+                self.assertEqual(temp_media.status, S.AWAITING_REVIEW)
+                self.assertIn("unreadable", temp_media.metadata["review_reason"])
+                self.convert_dispatch.assert_not_called()
+
+    def test_a_phone_jpeg_with_extra_frames_is_still_classified(self):
+        # MPO: a thumbnail or HDR gain map beside the shot, which viewers do not play.
+        temp_media = self._pending()
+
+        post = self._classify(
+            temp_media, body={"NSFW_Prob": 0.1}, staged=_two_frames("MPO")
+        )
+
+        post.assert_called_once()
+        self.assertEqual(temp_media.status, S.CLEARED)
 
     def test_a_row_no_longer_pending_is_left_alone(self):
         for status in (S.AWAITING_REVIEW, S.BLOCKED, S.OVERRIDE_CLEARED):

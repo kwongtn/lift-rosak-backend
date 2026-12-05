@@ -73,6 +73,24 @@ def _record_screening(temp_media, status: str, review_reason: str = "") -> bool:
     )
 
 
+def _unscorable(temp_media) -> str:
+    """Why the classifier cannot vouch for the whole file, or "".
+
+    It scores one frame, so anything that plays more is held. An MPO is a phone's JPEG
+    with extras of the same shot (thumbnail, HDR gain map) that viewers do not play.
+    """
+    try:
+        with temp_media.file.open() as stream:
+            image = Image.open(stream)
+            if getattr(image, "is_animated", False) and image.format != "MPO":
+                return "animated image: the classifier scores one frame"
+    except Exception as e:
+        # A web upload carries no MIME type, so a video lands here too.
+        logger.warning("Could not read upload %s to screen it: %r", temp_media.id, e)
+        return f"unreadable image: {e!r}"[:300]
+    return ""
+
+
 @celery_app.task(bind=True)
 def check_temporary_media_nsfw(self, *, temporary_media_id: str | int):
     from common.models import TemporaryMedia
@@ -108,6 +126,10 @@ def check_temporary_media_nsfw(self, *, temporary_media_id: str | int):
 
     if not (settings.RAPID_API_KEY and settings.RAPID_API_NSFW_TEST_URL):
         _record_screening(temp_media, hold, "NSFW classifier not configured")
+        return
+
+    if reason := _unscorable(temp_media):
+        _record_screening(temp_media, hold, reason)
         return
 
     # Any answer that is not a usable score holds the upload for an admin.
