@@ -1,3 +1,5 @@
+import logging
+
 import boto3
 from asgiref.sync import async_to_sync
 from django.conf import settings
@@ -12,9 +14,12 @@ from rest_framework.views import APIView
 
 from common.enums import TemporaryMediaStatus, TemporaryMediaType
 from common.exif import JPEG_MAGIC, strip_gps
-from common.models import TemporaryMedia
-from common.utils import FirebaseUser
+from common.models import TemporaryMedia, User
+from common.utils import FirebaseUser, parse_int_id
+from rosak.permissions import has_admin_claim
 from spotting.models import Event
+
+logger = logging.getLogger(__name__)
 
 
 def get_s3_resource():
@@ -50,6 +55,16 @@ def _without_gps(file):
     return ContentFile(strip_gps(file.read()))
 
 
+async def _is_admin(user: User) -> bool:
+    """The house admin check; a check that fails counts as not an admin."""
+    try:
+        return await has_admin_claim(user)
+    except Exception:
+        # Fail closed: the caller holds the upload for review instead.
+        logger.warning("Admin check failed for user %s", user.id, exc_info=True)
+        return False
+
+
 class GenericUpload(APIView):
     @transaction.atomic
     @async_to_sync
@@ -74,6 +89,7 @@ class GenericUpload(APIView):
 
         # Create metadata & some checks
         metadata = {}
+        media_status = TemporaryMediaStatus.PENDING
         if upload_type == TemporaryMediaType.SPOTTING_EVENT:
             spotting_event_id = data["related_id"]
             metadata["spotting_event_id"] = spotting_event_id
@@ -83,7 +99,19 @@ class GenericUpload(APIView):
                 return Response(status=status.HTTP_403_FORBIDDEN)
 
         elif upload_type == TemporaryMediaType.INCIDENT_CALENDAR_INCIDENT:
-            metadata["calendar_incident_id"] = data["related_id"]
+            from incident.models import CalendarIncident
+
+            # The default manager hides soft-deleted incidents.
+            incident = await CalendarIncident.objects.filter(
+                id=parse_int_id(data.get("related_id"))
+            ).afirst()
+            if incident is None:
+                return Response(status=status.HTTP_404_NOT_FOUND)
+
+            metadata["calendar_incident_id"] = incident.id
+            # Anyone but the author or an admin waits for an admin to release it.
+            if incident.created_by_id != user.id and not await _is_admin(user):
+                media_status = TemporaryMediaStatus.AWAITING_REVIEW
 
         else:
             return Response(status=status.HTTP_400_BAD_REQUEST)
@@ -98,8 +126,13 @@ class GenericUpload(APIView):
             file=File(file=_without_gps(file), name=extension),
             upload_type=upload_type,
             metadata=metadata,
-            status=TemporaryMediaStatus.PENDING,
+            status=media_status,
         )
 
-        # Return valid response
+        # Return valid response; the web tells a held uploader it awaits review.
+        if media_status == TemporaryMediaStatus.AWAITING_REVIEW:
+            return Response(
+                {"status": TemporaryMediaStatus.AWAITING_REVIEW.value},
+                status=status.HTTP_201_CREATED,
+            )
         return Response(None, status=status.HTTP_201_CREATED)

@@ -1,3 +1,4 @@
+from django.db import transaction
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 
@@ -19,26 +20,22 @@ def convert_temporary_media_to_media(
     if instance.status == TemporaryMediaStatus.AWAITING_REVIEW:
         return
 
+    # Tasks are queued on commit: the upload view is atomic, and a task must find
+    # the row it is given.
+    task_kwargs = {"temporary_media_id": instance.id}
     if instance.uploader.clearances.filter(
         name=ClearanceType.TRUSTED_MEDIA_UPLOADER
     ).exists():
         instance.status = TemporaryMediaStatus.TRUSTED_CLEARED
-        instance.save()
-        convert_temporary_media_to_media_task.apply_async(
-            kwargs={
-                "temporary_media_id": instance.id,
-            }
+        instance.save(update_fields=["status"])
+        transaction.on_commit(
+            lambda: convert_temporary_media_to_media_task.apply_async(
+                kwargs=task_kwargs
+            )
         )
 
-    else:
-        if instance.status == TemporaryMediaStatus.PENDING:
-            convert_temporary_media_to_media_task.apply_async(
-                kwargs={
-                    "temporary_media_id": instance.id,
-                }
-            )
-            check_temporary_media_nsfw.apply_async(
-                kwargs={
-                    "temporary_media_id": instance.id,
-                }
-            )
+    elif instance.status == TemporaryMediaStatus.PENDING:
+        # Screening only: the classifier queues convert when it clears the upload.
+        transaction.on_commit(
+            lambda: check_temporary_media_nsfw.apply_async(kwargs=task_kwargs)
+        )

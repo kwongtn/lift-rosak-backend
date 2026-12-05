@@ -383,3 +383,15 @@ def get_trends(
 def should_upload_media():
     feat_flag = FeatureFlag.objects.filter(name=FeatureFlagType.IMAGE_UPLOAD).first()
     return feat_flag is not None and feat_flag.enabled
+
+
+def parse_int_id(value: object) -> int | None:
+    """`value` as a row id when it is an int or a string of ASCII digits, else None.
+
+    Stricter than `int()`, which also takes " 12", "1_000", "-3", full-width digits
+    and `True`.
+    """
+    if isinstance(value, bool):
+        return None
+    text = str(value)
+    return int(text) if text.isascii() and text.isdecimal() else None

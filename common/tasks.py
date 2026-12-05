@@ -1,11 +1,12 @@
 import datetime
 import logging
-import time
 
 import requests
 from discord_webhook import DiscordEmbed, DiscordWebhook
 from django.conf import settings
 from django.core.files.base import ContentFile
+from django.db import transaction
+from django.db.models import Q
 from django.utils.timezone import now
 from PIL import ExifTags, Image, Jpeg2KImagePlugin, JpegImagePlugin, TiffImagePlugin
 from pillow_heif import register_heif_opener
@@ -16,13 +17,39 @@ from common.enums import (
     TemporaryMediaType,
 )
 from common.exif import strip_gps
-from incident.models import CalendarIncidentMedia
+from incident.models import CalendarIncident, CalendarIncidentMedia
 from rosak.celery import app as celery_app
 from spotting.models import Event, EventMedia
 
 register_heif_opener()
 
 logger = logging.getLogger(__name__)
+
+# The only statuses that passed screening: the classifier, a trusted uploader or an
+# admin cleared them. Convert publishes nothing else.
+PUBLISHABLE_STATUSES = (
+    TemporaryMediaStatus.CLEARED,
+    TemporaryMediaStatus.TRUSTED_CLEARED,
+    TemporaryMediaStatus.OVERRIDE_CLEARED,
+)
+NSFW_CHECK_TIMEOUT_SECONDS = 30
+# TemporaryMedia.metadata key: never purge this row (see cleanup_temporary_media_task).
+KEEP_FOR_TAKEDOWN = "keep_for_takedown"
+
+
+def _record_screening(temp_media, status: str, review_reason: str = "") -> bool:
+    """Store a verdict on a row that is still PENDING.
+
+    False when the row left PENDING meanwhile (an admin decided first): a verdict
+    never overwrites that decision.
+    """
+    if review_reason:
+        temp_media.metadata["review_reason"] = review_reason
+    return bool(
+        type(temp_media)
+        .objects.filter(id=temp_media.id, status=TemporaryMediaStatus.PENDING)
+        .update(status=status, metadata=temp_media.metadata, modified=now())
+    )
 
 
 @celery_app.task(bind=True)
@@ -33,71 +60,144 @@ def check_temporary_media_nsfw(self, *, temporary_media_id: str | int):
         id=temporary_media_id,
     ).first()
     if not temp_media:
-        logger.info("Temporary media not found, restarting task in 2 seconds")
-        time.sleep(2)
-        check_temporary_media_nsfw.apply_async(
-            kwargs={
-                "temporary_media_id": temporary_media_id,
-            }
-        )
+        # Dispatched on commit, so a missing row was deleted: nothing to screen.
+        logger.info("Temporary media %s not found, skipping", temporary_media_id)
         return
 
-    if temp_media.status is not TemporaryMediaStatus.PENDING:
+    # By value: the column holds a plain string, never the enum member itself.
+    if temp_media.status != TemporaryMediaStatus.PENDING:
         logger.info(
             f"Temporary media id {temp_media.id} of status {temp_media.status}, skipping..."
         )
         return
 
+    hold = TemporaryMediaStatus.AWAITING_REVIEW
     if (temp_media.metadata.get("mime_type") or "").startswith("video/"):
-        logger.info("Skipping NSFW check for video temp media %s", temp_media.id)
+        _record_screening(temp_media, hold, "video: the classifier scores images only")
         return
 
     if temp_media.uploader.clearances.filter(
         name=ClearanceType.TRUSTED_MEDIA_UPLOADER
     ).exists():
-        temp_media.status = TemporaryMediaStatus.TRUSTED_CLEARED
-        temp_media.save()
-        convert_temporary_media_to_media_task.apply_async(
-            kwargs={
-                "temporary_media_id": temporary_media_id,
-            }
-        )
+        if _record_screening(temp_media, TemporaryMediaStatus.TRUSTED_CLEARED):
+            convert_temporary_media_to_media_task.apply_async(
+                kwargs={"temporary_media_id": temp_media.id}
+            )
         return
 
-    response = requests.post(
-        url=settings.RAPID_API_NSFW_TEST_URL,
-        json={
-            "url": temp_media.file.url,
-        },
-        headers={
-            "content-type": "application/json",
-            "X-RapidAPI-Key": settings.RAPID_API_KEY,
-            "X-RapidAPI-Host": settings.RAPID_API_NSFW_HOST,
-        },
-    )
+    if not (settings.RAPID_API_KEY and settings.RAPID_API_NSFW_TEST_URL):
+        _record_screening(temp_media, hold, "NSFW classifier not configured")
+        return
 
-    res = response.json()
-    logger.info(res)
-    nsfw_probability = res.get("NSFW_Prob", None)
-    temp_media.metadata["nsfw_probability"] = nsfw_probability
-
-    # If score lower than threshold, set entry as BLOCKED
-    if nsfw_probability > settings.RAPID_API_NSFW_THRESHOLD:
-        temp_media.status = TemporaryMediaStatus.BLOCKED
-        temp_media.save()
-    else:
-        temp_media.status = TemporaryMediaStatus.CLEARED
-        temp_media.save()
-        convert_temporary_media_to_media_task.apply_async(
-            kwargs={
-                "temporary_media_id": temporary_media_id,
-            }
+    # Any answer that is not a usable score holds the upload for an admin.
+    try:
+        response = requests.post(
+            url=settings.RAPID_API_NSFW_TEST_URL,
+            json={
+                "url": temp_media.file.url,
+            },
+            headers={
+                "content-type": "application/json",
+                "X-RapidAPI-Key": settings.RAPID_API_KEY,
+                "X-RapidAPI-Host": settings.RAPID_API_NSFW_HOST,
+            },
+            timeout=NSFW_CHECK_TIMEOUT_SECONDS,
         )
+        if not 200 <= response.status_code < 300:
+            raise ValueError(f"HTTP {response.status_code}")
+        nsfw_probability = response.json()["NSFW_Prob"]
+        # bool is an int; NaN and infinity fail the range check.
+        if isinstance(nsfw_probability, bool) or not (
+            isinstance(nsfw_probability, (int, float)) and 0 <= nsfw_probability <= 1
+        ):
+            raise ValueError(f"unusable score {nsfw_probability!r}")
+    except Exception as e:
+        logger.exception("NSFW check failed for %s; holding it", temp_media.id)
+        _record_screening(temp_media, hold, f"NSFW check failed: {e!r}"[:300])
+        return
+
+    temp_media.metadata["nsfw_probability"] = nsfw_probability
+    if nsfw_probability > settings.RAPID_API_NSFW_THRESHOLD:
+        _record_screening(temp_media, TemporaryMediaStatus.BLOCKED)
+    elif _record_screening(temp_media, TemporaryMediaStatus.CLEARED):
+        convert_temporary_media_to_media_task.apply_async(
+            kwargs={"temporary_media_id": temp_media.id}
+        )
+
+
+def _publish(temp_media, *, taken: datetime.datetime | None, **media_fields) -> None:
+    """Create the public Media row and its link, and mark the upload TO_DELETE.
+
+    One transaction, so a failed link never leaves a public, unattached photo. Lock
+    order: the TemporaryMedia row first, then the target.
+    """
+    from common.models import Media, TemporaryMedia
+    from common.utils import parse_int_id
+
+    with transaction.atomic():
+        # Re-read under the lock: an admin may have held or blocked the upload, or
+        # another run published it, while this run worked.
+        locked = (
+            TemporaryMedia.objects.select_for_update().filter(id=temp_media.id).first()
+        )
+        if locked is None or locked.status not in PUBLISHABLE_STATUSES:
+            logger.info(f"Temporary media {temp_media.id} changed, skipping...")
+            return
+
+        event = incident_id = None
+        if temp_media.upload_type == TemporaryMediaType.SPOTTING_EVENT:
+            # shortcut: a gone event still publishes the photo unattached; make it
+            # INVALID_UPLOAD like an incident once spotting deletion handles uploads.
+            event = Event.objects.filter(
+                id=temp_media.metadata["spotting_event_id"]
+            ).first()
+            if event is not None and temp_media.uploader_id != event.reporter_id:
+                raise RuntimeError(
+                    f"User {temp_media.uploader_id} is not the event reporter for event {event.id}"
+                )
+
+        elif temp_media.upload_type == TemporaryMediaType.INCIDENT_CALENDAR_INCIDENT:
+            incident_id = parse_int_id(temp_media.metadata.get("calendar_incident_id"))
+            # The default manager hides soft-deleted incidents.
+            if not CalendarIncident.objects.filter(id=incident_id).exists():
+                locked.status = TemporaryMediaStatus.INVALID_UPLOAD
+                locked.save(update_fields=["status"])
+                return
+
+        else:
+            raise RuntimeError(f"Invalid upload type: {temp_media.upload_type}")
+
+        media = Media.objects.create(
+            created=temp_media.created,
+            file=ContentFile(temp_media.file.url, name=temp_media.file.name),
+            uploader_id=temp_media.uploader_id,
+            caption=temp_media.metadata.get("caption", "") or "",
+            duration=temp_media.metadata.get("duration"),
+            **media_fields,
+        )
+
+        if event is not None:
+            EventMedia.objects.create(
+                media_id=media.id,
+                event_id=event.id,
+            )
+        elif incident_id is not None:
+            CalendarIncidentMedia.objects.create(
+                media_id=media.id,
+                calendar_incident_id=incident_id,
+                timestamp=taken,
+            )
+
+        # The Media row now holds the Discord copy's reference, so a takedown starts
+        # there and this row need not be kept (see KEEP_FOR_TAKEDOWN).
+        locked.metadata["media_id"] = str(media.id)
+        locked.status = TemporaryMediaStatus.TO_DELETE
+        locked.save(update_fields=["status", "metadata"])
 
 
 @celery_app.task(bind=True)
 def convert_temporary_media_to_media_task(self, *, temporary_media_id: str | int):
-    from common.models import Media, TemporaryMedia
+    from common.models import TemporaryMedia
     from common.utils import should_upload_media
 
     if not should_upload_media():
@@ -107,26 +207,17 @@ def convert_temporary_media_to_media_task(self, *, temporary_media_id: str | int
         id=temporary_media_id
     ).first()
     if not temp_media:
-        logger.info("Temporary media not found, restarting task in 2 seconds")
-        time.sleep(2)
-        convert_temporary_media_to_media_task.apply_async(
-            kwargs={
-                "temporary_media_id": temporary_media_id,
-            }
-        )
+        # Dispatched on commit, so a missing row was deleted: nothing to publish.
+        logger.info("Temporary media %s not found, skipping", temporary_media_id)
         return
 
-    if temp_media.status in [
-        TemporaryMediaStatus.BLOCKED,
-        TemporaryMediaStatus.TO_DELETE,
-        TemporaryMediaStatus.INVALID_UPLOAD,
-    ]:
+    if temp_media.status not in PUBLISHABLE_STATUSES:
         logger.info(f"Temporary media is of type {temp_media.status}, skipping...")
         return
 
     if temp_media.upload_type not in [i[0] for i in TemporaryMediaType.choices]:
         temp_media.status = TemporaryMediaStatus.INVALID_UPLOAD
-        temp_media.save()
+        temp_media.save(update_fields=["status"])
 
         raise RuntimeError(f"Invalid upload type: {temp_media.upload_type}")
 
@@ -203,7 +294,7 @@ def convert_temporary_media_to_media_task(self, *, temporary_media_id: str | int
 
                 temp_media.uploaded_discord = True
                 temp_media.discord_res = discord_res
-                temp_media.save()
+                temp_media.save(update_fields=["uploaded_discord", "discord_res"])
             else:
                 discord_res = temp_media.discord_res
 
@@ -220,10 +311,9 @@ def convert_temporary_media_to_media_task(self, *, temporary_media_id: str | int
             except (ValueError, TypeError):
                 taken = None
 
-            media = Media.objects.create(
-                created=temp_media.created,
-                file=ContentFile(temp_media.file.url, name=temp_media.file.name),
-                uploader_id=temp_media.uploader_id,
+            _publish(
+                temp_media,
+                taken=taken,
                 message_id=discord_res["id"],
                 file_id=discord_attachment.get("id", None),
                 file_name=discord_attachment.get("filename")
@@ -235,43 +325,12 @@ def convert_temporary_media_to_media_task(self, *, temporary_media_id: str | int
                 content_type=discord_attachment.get("content_type")
                 or mime_type
                 or None,
-                caption=temp_media.metadata.get("caption", "") or "",
-                duration=temp_media.metadata.get("duration"),
             )
-
-            if temp_media.upload_type == TemporaryMediaType.SPOTTING_EVENT:
-                if event := Event.objects.filter(
-                    id=temp_media.metadata["spotting_event_id"]
-                ).first():
-                    if temp_media.uploader_id != event.reporter_id:
-                        raise RuntimeError(
-                            f"User {temp_media.uploader_id} is not the event reporter for event {event.id}"
-                        )
-
-                    EventMedia.objects.create(
-                        media_id=media.id,
-                        event_id=event.id,
-                    )
-
-            elif (
-                temp_media.upload_type == TemporaryMediaType.INCIDENT_CALENDAR_INCIDENT
-            ):
-                CalendarIncidentMedia.objects.create(
-                    media_id=media.id,
-                    calendar_incident_id=temp_media.metadata["calendar_incident_id"],
-                    timestamp=taken,
-                )
-
-            else:
-                raise RuntimeError(f"Invalid upload type: {temp_media.upload_type}")
-
-            temp_media.status = TemporaryMediaStatus.TO_DELETE
 
     except Exception as e:
         logger.exception(e)
         temp_media.fail_count += 1
-
-    temp_media.save()
+        temp_media.save(update_fields=["fail_count"])
 
 
 @celery_app.task(bind=True)
@@ -282,31 +341,32 @@ def cleanup_temporary_media_task(self, *args, **kwargs):
     if not should_upload_media():
         return
 
+    # Only screened rows are retried; PENDING waits for the classifier or an admin.
+    # A cleared row untouched for 5 minutes is not queued or running any more; an
+    # admin release (OVERRIDE_CLEARED) goes at once.
     for temp_media in TemporaryMedia.objects.filter(
-        created__lte=now() - datetime.timedelta(minutes=5),
+        Q(status=TemporaryMediaStatus.OVERRIDE_CLEARED)
+        | Q(
+            status__in=[
+                TemporaryMediaStatus.CLEARED,
+                TemporaryMediaStatus.TRUSTED_CLEARED,
+            ],
+            modified__lt=now() - datetime.timedelta(minutes=5),
+        ),
         fail_count__lt=5,
-        status__in=[TemporaryMediaStatus.PENDING],
-    ).filter():
+    ):
         convert_temporary_media_to_media_task.apply_async(
             kwargs={
                 "temporary_media_id": temp_media.id,
             }
         )
 
-    for temp_media in TemporaryMedia.objects.filter(
-        status__in=[TemporaryMediaStatus.OVERRIDE_CLEARED],
-        fail_count__lt=5,
-    ).filter():
-        convert_temporary_media_to_media_task.apply_async(
-            kwargs={
-                "temporary_media_id": temp_media.id,
-            }
-        )
-
+    # A row marked KEEP_FOR_TAKEDOWN holds the only reference to a Discord copy that
+    # never became a Media, which a later takedown needs, so it stays.
     TemporaryMedia.objects.filter(
         status=TemporaryMediaStatus.TO_DELETE,
         created__lte=now() - datetime.timedelta(days=30),
-    ).delete()
+    ).exclude(metadata__has_key=KEEP_FOR_TAKEDOWN).delete()
 
 
 @celery_app.task(bind=True)
@@ -324,17 +384,9 @@ def add_width_height_to_media_task(
     # We assume that filename is unique
     media: Media = Media.objects.filter(file=filename).first()
     if not media:
-        logger.info(f"Media '{filename}' not found, restarting task in 2 seconds")
-        time.sleep(2)
-        add_width_height_to_media_task.apply_async(
-            kwargs={
-                "filename": filename,
-                "width": width,
-                "height": height,
-                "content_type": content_type,
-            }
-        )
-        return
+        # ImgurStorage queues this before the Media row commits; wait, but not forever.
+        logger.info(f"Media '{filename}' not found, retrying in 2 seconds")
+        raise self.retry(countdown=2, max_retries=5)
 
     media.width = width
     media.height = height

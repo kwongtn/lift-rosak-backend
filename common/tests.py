@@ -301,12 +301,10 @@ class CleanupTemporaryMediaTaskTests(TestCase):
         with patch(TASK_APPLY_ASYNC) as mock_apply_async:
             cleanup_temporary_media_task.apply()
 
-        self.assertEqual(mock_apply_async.call_count, 2)
-        dispatched_ids = {
-            c.kwargs["kwargs"]["temporary_media_id"]
-            for c in mock_apply_async.call_args_list
-        }
-        self.assertEqual(dispatched_ids, {stale_pending.id, override_cleared.id})
+        # PENDING waits for screening; only the admin release is converted.
+        mock_apply_async.assert_called_once_with(
+            kwargs={"temporary_media_id": override_cleared.id}
+        )
 
         # The old TO_DELETE row is garbage-collected; everything else stays.
         self.assertFalse(TemporaryMedia.objects.filter(id=old_to_delete.id).exists())
@@ -340,8 +338,12 @@ class TemporaryMediaSignalTests(TestCase):
             firebase_id="temporary-media-signal-uid",
         )
 
-    def test_signal_dispatches_conversion_for_pending(self):
-        with patch(SIGNAL_APPLY_ASYNC) as mock_apply_async:
+    def test_signal_sends_pending_to_screening_not_conversion(self):
+        with (
+            patch(SIGNAL_APPLY_ASYNC) as mock_apply_async,
+            patch(SIGNAL_NSFW_APPLY_ASYNC) as mock_nsfw_apply_async,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
             temp_media = TemporaryMedia.objects.create(
                 uploader=self.user,
                 upload_type=TemporaryMediaType.SPOTTING_EVENT,
@@ -349,7 +351,8 @@ class TemporaryMediaSignalTests(TestCase):
                 metadata={},
             )
 
-        mock_apply_async.assert_called_once_with(
+        mock_apply_async.assert_not_called()
+        mock_nsfw_apply_async.assert_called_once_with(
             kwargs={"temporary_media_id": temp_media.id}
         )
         self.assertEqual(temp_media.status, TemporaryMediaStatus.PENDING)
@@ -358,7 +361,10 @@ class TemporaryMediaSignalTests(TestCase):
         clearance = Clearance.objects.get(name=ClearanceType.TRUSTED_MEDIA_UPLOADER)
         UserClearance.objects.create(user=self.user, clearance=clearance)
 
-        with patch(SIGNAL_APPLY_ASYNC) as mock_apply_async:
+        with (
+            patch(SIGNAL_APPLY_ASYNC) as mock_apply_async,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
             temp_media = TemporaryMedia.objects.create(
                 uploader=self.user,
                 upload_type=TemporaryMediaType.SPOTTING_EVENT,
@@ -2113,7 +2119,8 @@ class TemporaryMediaConversionTaskTests(TestCase):
                 uploader=self.user,
                 file=f"temporary_media/{filename}",
                 upload_type=upload_type,
-                status=TemporaryMediaStatus.PENDING,
+                # Screened: convert publishes nothing else.
+                status=TemporaryMediaStatus.CLEARED,
                 metadata=metadata,
             )
 

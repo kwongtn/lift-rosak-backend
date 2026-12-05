@@ -9,6 +9,7 @@ from common.models import (
     UserClearance,
     UserJejakTransaction,
 )
+from generic.admin import JsonPrettifyAdminMixin
 from mlptf.admin import UserBadgeStackedInline
 
 
@@ -51,14 +52,15 @@ class MediaAdmin(admin.ModelAdmin):
         "uploader",
     ]
     search_fields = [
-        "uploader",
+        "uploader__nickname",
+        "uploader__firebase_id",
     ]
 
     def width_x_height(self, instance):
         return f"{instance.width} x {instance.height}"
 
 
-class TemporaryMediaAdmin(admin.ModelAdmin):
+class TemporaryMediaAdmin(JsonPrettifyAdminMixin, admin.ModelAdmin):
     fields = (
         "id",
         "created",
@@ -93,11 +95,12 @@ class TemporaryMediaAdmin(admin.ModelAdmin):
         "fail_count",
     ]
     search_fields = [
-        "uploader",
+        "uploader__nickname",
+        "uploader__firebase_id",
     ]
 
     def prettified_metadata(self, instance):
-        self.prettify_json(instance.metadata)
+        return self.prettify_json(instance.metadata)
 
 
 class UserClearanceStackedInline(admin.StackedInline):
