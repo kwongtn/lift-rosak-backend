@@ -10,6 +10,26 @@
 
 ## Traps
 
+### [2026-12-06] reporting: taking a note back also took back its review
+
+**Problem**: A writer could undo or "Remove my note" a flagged or hidden note: its flags left To review, and after an undo the same text could be sent again, shown and unflagged.
+**Root Cause**: The review reads took live rows only (`is_removed=False`, `note_removed_at` null), and nothing tied a hide to the writer's next note.
+**Fix**: `board.pending_flags()` keeps taken-back notes until `moderate_entry` decides them (the list also names hidden units and dismissed issues), and `faults._note_held` refuses new notes (`NOTE_HELD`) for `NOTE_HOLD_HOURS` after a hide, until a keep. Tests `reporting/test_fault_note_gap_fixes.py`.
+**Prevention**: For every moderation state, check what each of the writer's own actions (undo, remove, resend) does to it: none may end a review.
+
+### [2026-12-06] reporting: small note gaps found by review
+
+- A replayed `clientKey` answered another kind of send: `addMyAssetNote` with the claim's key said `RECORDED` and saved no note. `faults._replay(note_on=...)` now checks what the earlier row was. An idempotency key lookup checks the operation, not only the key.
+- A note of zero-width characters was stored and showed blank: `str.strip()` keeps Unicode format (Cf) characters. `notes.tidy` returns "" for whitespace and Cf only.
+- The vote that closed an issue took no note: `note_targets` looked at open issues only. Check a "just did X" rule against the case where X ends the state it looks at.
+
+### [2026-12-06] reporting: a blocked moderator kept the moderator-only reads
+
+**Problem**: `User.is_blocked` stopped every equipment write, but `viewer_is_moderator` looked only at the `ASSET_MODERATOR` clearance, so a blocked moderator still read the moderator-only fields (`labelSeen`, `locationHint`, `needsReview`) and `canModerateAssets` stayed true.
+**Root Cause**: The block was checked in the write services only.
+**Fix**: `viewer_is_moderator` is false for a blocked account (`reporting/schema/scalars.py`), which also covers note texts, flags and `assetModerationQueue`; test `reporting/test_fault_graphql_notes.py`.
+**Prevention**: A block covers reads that a clearance unlocks, not only writes: check both in one place.
+
 ### [2026-12-06] reporting: a null reporter is no longer proof of an automatic row
 
 **Problem**: Equipment reports, votes and resolutions `PROTECT`ed their account, so an account that had ever reported could not be deleted. Just emptying the user would not do: a rider's claim with no writer reads as invalid, and treating all of them as one unknown rider would change "confirmed" and the tallies.

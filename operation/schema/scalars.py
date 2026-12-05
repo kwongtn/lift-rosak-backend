@@ -262,7 +262,8 @@ def visible_units(
     """The units anyone may see: all but hidden ones (an unverified rider unit with
     no issue other than dismissed ones and no team mark, or one a moderator hid; the
     fault services set `is_hidden`). The one filter behind the `Asset` type and every equipment-fault
-    resolver, so no path lists a hidden unit."""
+    resolver, so no path lists a hidden unit, except moderators' flagged notes under To
+    review."""
     units = models.Asset.objects.all() if queryset is None else queryset
     return units.filter(is_hidden=False)
 

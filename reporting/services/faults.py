@@ -16,11 +16,12 @@ follow the order the locks were granted (a "works" that committed while retract 
 waited stays older than its hold row).
 
 The log is append-only: rows are added or retracted (`is_removed`), never rewritten,
-except that combining and merging move reports to another issue or unit, and deleting
-an account unlinks its rows. Hold rows (`HOLD`) and automatic closes (`AUTO_RESOLVE`)
-are `source=SYSTEM` reports with no reporter; Django admin rows have no reporter,
-`from_moderator` and `source=ADMIN`. A deleted account's rows have no user either,
-and alone carry `unlinked_key` (`unlink_account`).
+except that combining and merging move reports to another issue or unit, a note is
+hidden, removed or marked reviewed, and deleting an account unlinks its rows. Hold
+rows (`HOLD`) and automatic closes (`AUTO_RESOLVE`) are `source=SYSTEM` reports with
+no reporter; Django admin rows have no reporter, `from_moderator` and `source=ADMIN`.
+A deleted account's rows have no user either, and alone carry `unlinked_key`
+(`unlink_account`).
 """
 
 import hashlib
@@ -28,7 +29,7 @@ import re
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import wraps
 from typing import ParamSpec, TypeVar
@@ -38,7 +39,7 @@ from cachalot.api import cachalot_disabled
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Min, Model, Q
+from django.db.models import Manager, Min, Model, Q
 from django.utils import timezone
 
 from operation.asset_classes import REGISTRY
@@ -50,16 +51,29 @@ from reporting.enums import (
     AssetReportError,
     AssetReportOutcome,
     DismissReason,
+    FlagReason,
     IssueSeverity,
     IssueState,
     ReportSource,
     ReportType,
     ResolutionKind,
 )
-from reporting.models import Issue, Report, ReportResolution, Resolution, Vote
-from reporting.services import alerts, lifecycle
+from reporting.models import (
+    Issue,
+    Report,
+    ReportFlag,
+    ReportResolution,
+    Resolution,
+    Vote,
+)
+from reporting.services import alerts, lifecycle, notes
 from reporting.services.alerts import AlertTrigger
-from reporting.services.board import load_entries, report_entry_id, vote_entry_id
+from reporting.services.board import (
+    claim_entry_id,
+    load_entries,
+    report_entry_id,
+    vote_entry_id,
+)
 from reporting.services.lifecycle import Entry, EntryKind, Evaluation
 
 ERR = AssetReportError
@@ -80,6 +94,7 @@ TEXT_MAX_LENGTH = 120  # Report.label_seen and location_hint
 MAX_LEVELS = len(StationLevel)
 MAX_FLOOR_LABELS = 6
 MAX_PLATFORMS = 8
+_CLAIMS = (EntryKind.BROKEN, EntryKind.WORKING)
 _KL = ZoneInfo(settings.TIME_ZONE)
 _ENTRY_ID = re.compile(r"^(r):([0-9a-fA-F-]{32,36})$|^(v):([0-9]{1,18})$")
 
@@ -272,6 +287,41 @@ def assets_enabled() -> bool:
     ).exists()
 
 
+def notes_enabled() -> bool:
+    """The `ASSET_NOTES` flag. A missing row means off."""
+    from common.enums import FeatureFlagType
+    from common.models import FeatureFlag
+
+    return FeatureFlag.objects.filter(
+        name=FeatureFlagType.ASSET_NOTES, enabled=True
+    ).exists()
+
+
+def _note_held(user_id: int, now: datetime) -> bool:
+    """Whether one of the account's notes was hidden in the last `NOTE_HOLD_HOURS` and
+    not kept since, undone and removed ones included: else an undo and a resend would
+    put a hidden note back."""
+    since = now - timedelta(hours=lifecycle.NOTE_HOLD_HOURS)
+    return Report.all_objects.filter(
+        reporter_id=user_id, note_hidden_at__gt=since
+    ).exists()
+
+
+def _note_error(
+    user_id: int | None, note: str, now: datetime
+) -> AssetReportError | None:
+    """Why this note cannot be stored; None when it can, or there is none. Stored only
+    while `ASSET_NOTES` is on (`NOTE_REJECTED`), while no note of the writer's is held
+    for a moderator (`NOTE_HELD`), and if it passes the filter (`NOTE_REJECTED`)."""
+    if not note:
+        return None
+    if not notes_enabled():
+        return ERR.NOTE_REJECTED
+    if user_id is not None and _note_held(user_id, now):
+        return ERR.NOTE_HELD
+    return None if notes.is_acceptable(note) else ERR.NOTE_REJECTED
+
+
 def is_moderator(user_id: int) -> bool:
     """Whether the user holds the `ASSET_MODERATOR` clearance."""
     from common.enums import ClearanceType
@@ -299,9 +349,10 @@ def parse_entry_id(entry_id: str) -> tuple[str, str]:
 # -- who writes ----------------------------------------------------------------------
 
 
-def _start(writer: Writer) -> "_Who | FaultResult":
+def _start(writer: Writer, *, paused_ok: bool = False) -> "_Who | FaultResult":
     """Steps 1 and 2 of a write: lock the user, then check the block and the flag.
-    The flag stops riders only; a blocked account stops whoever it is."""
+    The flag stops riders only, and not with `paused_ok` (a flag on a note); a
+    blocked account stops whoever it is."""
     flag_on = assets_enabled()
     if writer.user_id is None:
         if writer.source != ReportSource.ADMIN:
@@ -318,7 +369,7 @@ def _start(writer: Writer) -> "_Who | FaultResult":
     moderator = is_moderator(writer.user_id)
     if user["is_blocked"]:
         return FaultResult(error=ERR.BLOCKED)
-    if not flag_on and not moderator:
+    if not flag_on and not moderator and not paused_ok:
         return FaultResult(error=ERR.DISABLED)
     return _Who(writer.user_id, writer.source, moderator, user["created"], flag_on)
 
@@ -330,15 +381,28 @@ def _start_moderator(writer: Writer) -> "_Who | FaultResult":
     return who
 
 
-def _replay(who: _Who, client_key: uuid.UUID | None) -> FaultResult | None:
+def _replay(
+    who: _Who, client_key: uuid.UUID | None, note_on: str | None = None
+) -> FaultResult | None:
     """Step 3: a key this user already used, in either table and retracted or not,
-    answers with the earlier result and writes nothing."""
+    answers with the earlier result and writes nothing. It answers only its own kind
+    of send, else the new one would look saved: `note_on` is the claim `add_note`
+    writes on, which only that claim's note answers; a claim's send (None) is never
+    answered by a note. Anything else is a `FaultInputError`."""
     if who.user_id is None or client_key is None:
         return None
+    used = FaultInputError("This clientKey was used for another send.")
     report = Report.all_objects.filter(
         reporter_id=who.user_id, client_key=client_key
     ).first()
     if report is not None:
+        written_on = None
+        if report.type == ReportType.NOTE:
+            written_on = claim_entry_id(
+                report.pk, report.note_for_report_id, report.note_for_vote_id
+            )
+        if written_on != note_on:
+            raise used
         if report.issue_id is None:
             outcome = OUT.SENT_TO_MODERATORS
         elif report.type == ReportType.RESOLUTION and report.from_new_account:
@@ -359,6 +423,8 @@ def _replay(who: _Who, client_key: uuid.UUID | None) -> FaultResult | None:
     )
     if vote is None:
         return None
+    if note_on is not None:
+        raise used
     not_counted = not vote.is_upvote and vote.from_new_account
     return FaultResult(
         outcome=OUT.RECORDED_NOT_COUNTED if not_counted else OUT.RECORDED,
@@ -716,10 +782,11 @@ def _write_claim(
     opened: bool = False,
     label_seen: str = "",
     location_hint: str = "",
+    note: str = "",
 ) -> str:
     """Step 8: a `Vote` for a claim on an open issue with nothing typed; a `Report`
-    when it opens the issue, carries typed text, or has no user (Django admin).
-    Returns the entry ID."""
+    when it opens the issue, carries typed text (a note too), or has no user (Django
+    admin). Returns the entry ID."""
     facts = dict(
         problem=entry.problem,
         from_moderator=entry.from_moderator,
@@ -729,7 +796,7 @@ def _write_claim(
         occurred_at=entry.at,
     )
     broken = entry.kind is EntryKind.BROKEN
-    if who.user_id is not None and not (opened or label_seen or location_hint):
+    if who.user_id is not None and not (opened or label_seen or location_hint or note):
         # A new vote points at the issue's oldest "broken" report, removed or not.
         oldest = (
             Report.all_objects.filter(issue=issue, type=ReportType.FUNCTIONAL_BREAKDOWN)
@@ -752,6 +819,7 @@ def _write_claim(
         opened_issue=opened,
         label_seen=label_seen,
         location_hint=location_hint,
+        description=note,
         **facts,
     )
     return report_entry_id(report.pk)
@@ -766,6 +834,7 @@ def _report_broken(
     problem: str,
     label_seen: str,
     location_hint: str,
+    note: str,
     now: datetime,
 ) -> FaultResult:
     """Steps 4 to 11 of a "broken" on a unit whose lock is held."""
@@ -820,6 +889,7 @@ def _report_broken(
         opened=opening,
         label_seen=label_seen,
         location_hint=location_hint,
+        note=note,
     )
     _, flagged = _recompute(issue, now)
     _refresh_hidden(asset.pk)
@@ -859,22 +929,26 @@ def report_problem(
     as a confirmation (rule 1). Exactly one of `asset_id` and `new_unit`; with
     `new_unit` the unit is found or added first (`SIMILAR_UNIT` while listed units
     may be the same one and `is_different_unit` is false). `problem` is required to
-    open an issue on a class with several. A note is refused until notes arrive (1b).
+    open an issue on a class with several. A `note` is public; when it cannot be
+    stored (`_note_error`: `NOTE_REJECTED` or `NOTE_HELD`) nothing is written.
     """
     if (asset_id is None) == (new_unit is None):
         raise FaultInputError("Send exactly one of assetId and newUnit.")
     label_seen = _text(label_seen, "labelSeen")
+    note = notes.tidy(note)
     unit = _clean_new_unit(new_unit) if new_unit is not None else None
-    if note:
-        return FaultResult(error=ERR.NOTE_REJECTED)
     with transaction.atomic():
         who = _start(writer)
         if isinstance(who, FaultResult):
             return who
         if (earlier := _replay(who, client_key)) is not None:
             return earlier
+        if error := _note_error(who.user_id, note, _now(now)):
+            return FaultResult(error=error)
         if unit is not None:
-            return _report_new_unit(who, unit, client_key, problem, label_seen, now)
+            return _report_new_unit(
+                who, unit, client_key, problem, label_seen, note, now
+            )
         asset = _visible_unit(asset_id)  # type: ignore[arg-type]
         if asset is None:
             return FaultResult(error=ERR.UNIT_GONE)
@@ -886,6 +960,7 @@ def report_problem(
             problem=problem,
             label_seen=label_seen,
             location_hint="",
+            note=note,
             now=_now(now),
         )
 
@@ -904,15 +979,17 @@ def report_working(
     """An "It works now" claim (`reportAssetWorking`). On the open issue it may close
     it (product spec 8.1); a moderator's closes it at once, if `seen_last_broken_at`
     still matches (else `CHANGED`). With nothing open, a team-marked unit takes it as
-    a team claim for the moderators; any other unit answers `CHANGED`."""
-    if note:
-        return FaultResult(error=ERR.NOTE_REJECTED)
+    a team claim for the moderators; any other unit answers `CHANGED`. A `note` is
+    refused as on a "broken"; a team claim's is read by moderators only."""
+    note = notes.tidy(note)
     with transaction.atomic():
         who = _start(writer)
         if isinstance(who, FaultResult):
             return who
         if (earlier := _replay(who, client_key)) is not None:
             return earlier
+        if error := _note_error(who.user_id, note, _now(now)):
+            return FaultResult(error=error)
         asset = _visible_unit(asset_id)
         if asset is None:
             return FaultResult(error=ERR.UNIT_GONE)
@@ -924,7 +1001,7 @@ def report_working(
         if issue is None:
             if asset.status != AssetStatus.UNDER_MAINTENANCE:
                 return _changed(asset_id=asset.pk)
-            return _team_claim(who, asset, client_key, now)
+            return _team_claim(who, asset, client_key, note, now)
         if _limit_reached(who, False, now):
             return FaultResult(error=ERR.LIMIT_REACHED, asset_id=asset.pk)
         if who.moderator and seen_last_broken_at is None:
@@ -942,7 +1019,7 @@ def report_working(
                 asset_id=asset.pk,
                 joined_existing=True,
             )
-        entry_id = _write_claim(who, issue, new, client_key)
+        entry_id = _write_claim(who, issue, new, client_key, note=note)
         ev, flagged = _recompute(issue, now)
         riders_closed = ev.resolution in (
             ResolutionKind.REPORTER,
@@ -963,7 +1040,11 @@ def report_working(
 
 
 def _team_claim(
-    who: _Who, asset: Asset, client_key: uuid.UUID | None, now: datetime
+    who: _Who,
+    asset: Asset,
+    client_key: uuid.UUID | None,
+    note: str,
+    now: datetime,
 ) -> FaultResult:
     """ "Works" on a team-marked unit with nothing open: a `RESOLUTION` report with no
     issue for the moderators, once per rider per unit per 12 hours, undone claims
@@ -986,6 +1067,7 @@ def _team_claim(
         source=who.source,
         from_moderator=who.moderator,
         client_key=client_key,
+        description=note,
         occurred_at=now,
     )
     entry_id = report_entry_id(claim.pk)
@@ -1003,11 +1085,13 @@ def retract(
     writer: Writer, entry_id: str, *, now: datetime | None = None
 ) -> FaultResult:
     """Undo (`retractAssetEntry`): the caller's own entry, at most 15 minutes old.
-    Retracts it and its issue's automatic closes, holds open an issue that was open
-    and would now close, then applies a due close. `UNDO_REFUSED` if the unit would
-    have two open issues. "Not found" and "not yours" answer alike (`CHANGED`), and
-    so does an entry a merge or a combine moved while this waited for the unit's
-    lock; an entry already undone answers as the first undo did."""
+    Retracts it, any note added to it and its issue's automatic closes, holds open an
+    issue that was open and would now close, then applies a due close.
+    `UNDO_REFUSED` if the unit would have two open issues. A note added later is
+    undone alone, with nothing recomputed. A dismissal is undone by the moderator who
+    made it, while still a moderator. "Not found" and "not yours" answer alike
+    (`CHANGED`), and so does an entry a merge or a combine moved while this waited
+    for the unit's lock; an entry already undone answers as the first undo did."""
     kind, pk = parse_entry_id(entry_id)
     if writer.user_id is None:
         raise FaultInputError("Only a signed-in user undoes their own entry.")
@@ -1015,12 +1099,12 @@ def retract(
         who = _start(writer)
         if isinstance(who, FaultResult):
             return who
-        row = _own_entry(kind, pk, writer.user_id)
+        row = _entry_place(kind, pk, writer.user_id)
         if row is None:
             return _changed()
         asset_id, issue_id = row
         _lock(LOCK_ASSET, asset_id)
-        if _own_entry(kind, pk, writer.user_id) != row:
+        if _entry_place(kind, pk, writer.user_id) != row:
             return _changed()
         now = _now(now)
         model = Report if kind == "r" else Vote
@@ -1037,14 +1121,21 @@ def retract(
             return FaultResult(
                 error=ERR.UNDO_EXPIRED, issue_id=issue_id, asset_id=asset_id
             )
-        if issue_id is None:  # a team claim (or an old row)
+        row_type = entry.type if kind == "r" else None
+        if row_type == ReportType.DISMISS and not who.moderator:
+            return _changed()
+        if row_type == ReportType.NOTE or issue_id is None:  # or a team claim
             model.all_objects.filter(pk=pk).update(is_removed=True)
+            _retract_note_of(kind, pk)
             return result
         _apply_due_close(asset_id, who.flag_on, now, alert=True)
         open_issue = _open_issue(asset_id)
         were_open = {open_issue.pk} if open_issue else set()
+        if row_type == ReportType.DISMISS:
+            were_open.add(issue_id)  # it was open when dismissed: it stays open
         point = transaction.savepoint()
         model.all_objects.filter(pk=pk).update(is_removed=True)
+        _retract_note_of(kind, pk)
         _retract_auto_closes([issue_id])
         settled = _settle(
             asset_id, {issue_id}, were_open, combine=False, flag_on=who.flag_on, now=now
@@ -1061,16 +1152,27 @@ def retract(
         return result
 
 
-def _own_entry(kind: str, pk: str, user_id: int) -> tuple[int, uuid.UUID | None] | None:
-    """(asset ID, issue ID) of the user's own report or vote, removed or not."""
+def _retract_note_of(kind: str, pk: str) -> None:
+    """An undone claim takes the note added to it with it."""
+    link = "note_for_report_id" if kind == "r" else "note_for_vote_id"
+    Report.available_objects.filter(**{link: pk}).update(is_removed=True)
+
+
+def _entry_place(
+    kind: str, pk: str, user_id: int | None = None
+) -> tuple[int, uuid.UUID | None] | None:
+    """(asset ID, issue ID) of a report or vote, removed or not; with `user_id`,
+    only that account's own."""
     if kind == "r":
-        found = Report.all_objects.filter(pk=pk, reporter_id=user_id).values_list(
-            "asset_id", "issue_id"
-        )
+        rows = Report.all_objects.filter(pk=pk)
+        if user_id is not None:
+            rows = rows.filter(reporter_id=user_id)
+        found = rows.values_list("asset_id", "issue_id")
     else:
-        found = Vote.all_objects.filter(pk=pk, user_id=user_id).values_list(
-            "report__asset_id", "report__issue_id"
-        )
+        rows = Vote.all_objects.filter(pk=pk)
+        if user_id is not None:
+            rows = rows.filter(user_id=user_id)
+        found = rows.values_list("report__asset_id", "report__issue_id")
     row = found.first()
     if row is None or row[0] is None:
         return None
@@ -1219,19 +1321,27 @@ def merge_units(
 # -- a deleted account -----------------------------------------------------------------
 
 
+def _every(model: type[Model]) -> Manager:
+    """All rows, soft-deleted ones included."""
+    return getattr(model, "all_objects", model._default_manager)
+
+
 def _account_rows(
     user_id: int,
 ) -> list[tuple[type[Model], uuid.UUID | int, int | None, int | None]]:
-    """(model, row ID, unit ID, station ID) of every report, vote and resolution that
-    names the account, removed ones included."""
+    """(model, row ID, unit ID, station ID) of every report, vote, resolution and
+    flag that names the account, removed ones included."""
     out: list[tuple[type[Model], uuid.UUID | int, int | None, int | None]] = []
     for model, mine, unit in (
         (Report, Q(reporter_id=user_id), "asset"),
         (Vote, Q(user_id=user_id), "report__asset"),
         (Resolution, Q(user_id=user_id), "issue__asset"),
+        (ReportFlag, Q(user_id=user_id), "report__asset"),
     ):
-        rows = model.all_objects.filter(mine).values_list(
-            "pk", f"{unit}_id", f"{unit}__station_id"
+        rows = (
+            _every(model)
+            .filter(mine)
+            .values_list("pk", f"{unit}_id", f"{unit}__station_id")
         )
         out += [(model, *row) for row in rows]
     return out
@@ -1242,11 +1352,14 @@ def unlink_account(user_id: int) -> None:
     """Runs inside an account's delete (`reporting.signals`): gives every row naming
     it an `unlinked_key`, and the delete's `SET_NULL` then empties the user. The
     rules take the key for the rider, so no count or state changes and nothing is
-    recomputed; only the key is written (`modified` stays).
+    recomputed. Its notes are hidden (a moderator can restore one), unless the admin
+    chose to keep them showing (`common.deletion`). Nothing else is written
+    (`modified` stays).
 
     A key is random and shared by the account's rows at one station: the rules only
     join rows of one station (an issue is one unit's, and units merge within their
-    station). A row with no unit gets its own."""
+    station). A row with no unit gets its own, and so does a flag: it only has to
+    differ from the note's other flags."""
     # shortcut: a delete of many accounts locks them one after another and holds every
     # lock to its commit, so a write by a later one can deadlock with it (Postgres
     # aborts one of the two: try again) and a few thousand at once could fill the
@@ -1270,10 +1383,19 @@ def unlink_account(user_id: int) -> None:
         keys: defaultdict[int, uuid.UUID] = defaultdict(uuid.uuid4)
         same_key: defaultdict[tuple[type[Model], uuid.UUID], list] = defaultdict(list)
         for model, pk, _, station in rows:
-            key = uuid.uuid4() if station is None else keys[station]
+            own = station is None or model is ReportFlag
+            key = uuid.uuid4() if own else keys[station]
             same_key[model, key].append(pk)
         for (model, key), pks in same_key.items():
-            model.all_objects.filter(pk__in=pks).update(unlinked_key=key)
+            _every(model).filter(pk__in=pks).update(unlinked_key=key)
+        from common.deletion import keeps_notes  # no module-level reporting -> common
+
+        if not keeps_notes():
+            Report.all_objects.filter(
+                reporter_id=user_id,
+                note_hidden_at__isnull=True,
+                note_removed_at__isnull=True,
+            ).exclude(description="").update(note_hidden_at=_now(None))
 
 
 # -- moderation ------------------------------------------------------------------------
@@ -1293,7 +1415,8 @@ def moderate_issue(
     (`moderateAssetIssue`). A dismissal needs the `last_broken_at` the moderator's
     page showed: a newer "broken", or an issue no longer open, answers `CHANGED`
     and changes nothing; so does an issue a merge moved to another unit while this
-    waited for the unit's lock. Moderators and Django admin only."""
+    waited for the unit's lock. `entry_id` is the dismissal's, for undo. Moderators
+    and Django admin only."""
     if dismiss is None and not mark_reviewed:
         raise FaultInputError("Nothing to do.")
     if dismiss is not None and seen_last_broken_at is None:
@@ -1310,14 +1433,14 @@ def moderate_issue(
         if unit.first() != asset_id:
             return _changed(issue_id=issue_id)
         now = _now(now)
-        result = FaultResult(outcome=OUT.RECORDED, issue_id=issue_id, asset_id=asset_id)
+        entry_id = None
         if dismiss is not None:
             _apply_due_close(asset_id, who.flag_on, now)
             issue = Issue.objects.get(pk=issue_id)
             seen = _ms(_naive_kl(seen_last_broken_at))  # type: ignore[arg-type]
             if issue.state not in OPEN_ISSUE_STATES or _ms(issue.last_broken_at) > seen:
                 return _changed(issue_id=issue_id, asset_id=asset_id)
-            Report.objects.create(
+            dismissal = Report.objects.create(
                 type=ReportType.DISMISS,
                 dismiss_reason=dismiss,
                 issue=issue,
@@ -1327,13 +1450,19 @@ def moderate_issue(
                 from_moderator=True,
                 occurred_at=now,
             )
+            entry_id = report_entry_id(dismissal.pk)
             _recompute(issue, now)
             _refresh_hidden(asset_id)
         if mark_reviewed:
             issue = Issue.objects.get(pk=issue_id)
             issue.reviewed_at = now
             _recompute(issue, now)
-        return result
+        return FaultResult(
+            outcome=OUT.RECORDED,
+            issue_id=issue_id,
+            entry_id=entry_id,
+            asset_id=asset_id,
+        )
 
 
 @_fresh_reads
@@ -1408,6 +1537,427 @@ def set_unit_hidden(asset_id: int, hidden: bool) -> FaultResult:
         unit.is_hidden = hidden
         unit.save(update_fields=["is_hidden"])
         return FaultResult(outcome=OUT.RECORDED, asset_id=asset_id)
+
+
+@_fresh_reads
+def unverify_unit(asset_id: int) -> FaultResult:
+    """Take a verification back. A rider unit with nothing but dismissed issues is
+    then hidden again. A unit the team listed stays verified. Saved with history."""
+    with transaction.atomic():
+        _lock(LOCK_ASSET, asset_id)
+        unit = Asset.objects.filter(pk=asset_id).first()
+        if unit is None:
+            return FaultResult(error=ERR.UNIT_GONE)
+        if unit.source == AssetSource.TEAM:
+            raise FaultInputError("A unit the team listed stays verified.")
+        if unit.is_verified:
+            unit.is_verified, unit.verified_at = False, None
+            unit.save(update_fields=["is_verified", "verified_at"])
+            _refresh_hidden(asset_id)
+        return FaultResult(outcome=OUT.RECORDED, asset_id=asset_id)
+
+
+@_fresh_reads
+def moderate_unit(
+    writer: Writer,
+    asset_id: int,
+    *,
+    verify: bool | None = None,
+    hide: bool | None = None,
+    merge_into: int | None = None,
+    now: datetime | None = None,
+) -> FaultResult:
+    """`moderateAssetUnit`, moderators only: exactly one of verify (or take it back),
+    hide (or show again) and merge into another unit (not undoable). The rules of
+    `verify_unit`, `set_unit_hidden` and `merge_units` apply."""
+    if sum(value is not None for value in (verify, hide, merge_into)) != 1:
+        raise FaultInputError("Send exactly one of verify, hide and mergeIntoAssetId.")
+    with transaction.atomic():
+        who = _start_moderator(writer)
+        if isinstance(who, FaultResult):
+            return who
+        if merge_into is not None:
+            return merge_units(asset_id, merge_into, now=now)
+        if hide is not None:
+            return set_unit_hidden(asset_id, hide)
+        if verify:
+            return verify_unit(asset_id, now=now)
+        return unverify_unit(asset_id)
+
+
+# -- notes and flags (product spec 7.7 and 8.4, build notes 5.6) -----------------------
+
+
+def _note_of(kind: str, pk: str) -> Report | None:
+    """The row holding the note of the claim `pk`: the claim's own report, else the
+    note added to it (not an undone one). A note-only row's ID finds itself."""
+    if kind == "r":
+        report = Report.all_objects.filter(pk=pk).first()
+        if report is None:
+            return None
+        if report.description:
+            return report
+        return Report.available_objects.filter(note_for_report_id=report.pk).first()
+    return Report.available_objects.filter(note_for_vote_id=pk).first()
+
+
+def _says_works(note: Report) -> bool:
+    """Whether the claim a note belongs to says the unit works."""
+    if note.note_for_vote_id is not None:
+        return Vote.all_objects.filter(
+            pk=note.note_for_vote_id, is_upvote=False
+        ).exists()
+    claim = note.note_for_report_id or note.pk
+    return Report.all_objects.filter(pk=claim, type=ReportType.RESOLUTION).exists()
+
+
+def note_targets(
+    user_id: int, asset_ids: Iterable[int], now: datetime
+) -> dict[int, str]:
+    """Per unit, the entry ID of the claim the account may add a note to now (product
+    spec 1.1a): its latest claim on the open issue while a new claim of that kind
+    would be ignored as a repeat. With nothing open: its claim that closed the latest
+    issue, for `UNDO_MINUTES`, or on a team-marked unit its latest unsettled team
+    claim of the last 12 hours, whichever is later. A claim with a note (a removed one
+    too) takes no other. Nothing unless both switches are on, for a rider whose
+    account is not blocked and has no note held (`_note_held`). The write and the API
+    (`viewerCanAddNote`) both ask here, so they cannot disagree. A fixed number of
+    queries for any number of units."""
+    from common.models import User
+
+    ids = list(set(asset_ids))
+    user = User.objects.filter(pk=user_id).values("created", "is_blocked").first()
+    if (
+        not ids
+        or user is None
+        or user["is_blocked"]
+        or not (assets_enabled() and notes_enabled())
+        or is_moderator(user_id)
+        or _note_held(user_id, now)
+    ):
+        return {}
+    issues = Issue.objects.filter(asset_id__in=ids, severity=IssueSeverity.BLOCKS_USE)
+    open_issues = dict(
+        issues.filter(state__in=OPEN_ISSUE_STATES).values_list("asset_id", "pk")
+    )
+    idle = [pk for pk in ids if pk not in open_issues]
+    # per idle unit, its latest issue closed in time for an undo
+    closed = {
+        asset_id: (issue_id, closed_at)
+        for asset_id, issue_id, closed_at in issues.filter(
+            asset_id__in=idle,
+            state=IssueState.RESOLVED,
+            closed_at__gte=now - timedelta(minutes=lifecycle.UNDO_MINUTES),
+        )
+        .order_by("asset_id", "-closed_at", "-opened_at", "-id")
+        .distinct("asset_id")
+        .values_list("asset_id", "pk", "closed_at")
+    }
+    logs = load_entries([*open_issues.values(), *(pk for pk, _ in closed.values())])
+    targets: dict[int, str] = {}
+    for asset_id, issue_id in open_issues.items():
+        entries = logs[issue_id]
+        mine = [e for e in entries if e.user_id == user_id and e.kind in _CLAIMS]
+        due = lifecycle.auto_close_due(lifecycle.evaluate(entries))
+        if not mine or (due is not None and due <= now):
+            continue
+        latest = max(mine, key=lambda e: (e.at, e.created, e.id))
+        if would_be_repeat(
+            user_id,
+            first_seen=user["created"],
+            moderator=False,
+            kind=latest.kind,
+            entries=entries,
+            now=now,
+        ):
+            targets[asset_id] = latest.id
+    for asset_id, (issue_id, closed_at) in closed.items():
+        for e in logs[issue_id]:
+            # `closed_at` is the closing claim's own time
+            if e.at == closed_at and e.user_id == user_id and e.kind in _CLAIMS:
+                targets[asset_id] = e.id
+    team_claims = (
+        Report.available_objects.filter(
+            reporter_id=user_id,
+            asset_id__in=idle,
+            asset__status=AssetStatus.UNDER_MAINTENANCE,
+            issue__isnull=True,
+            type=ReportType.RESOLUTION,
+            reviewed_at__isnull=True,
+            occurred_at__gt=now - REPEAT,
+        )
+        .order_by("asset_id", "-occurred_at", "-created", "-id")
+        .distinct("asset_id")
+        .values_list("asset_id", "pk", "occurred_at")
+    )
+    for asset_id, pk, occurred_at in team_claims:
+        # a closing claim made after the team claim is the one just sent
+        if asset_id not in targets or occurred_at > closed[asset_id][1]:
+            targets[asset_id] = report_entry_id(pk)
+    if not targets:
+        return {}
+    reports = [e[2:] for e in targets.values() if e.startswith("r:")]
+    votes = [e[2:] for e in targets.values() if e.startswith("v:")]
+    noted = {
+        report_entry_id(pk)
+        for pk in Report.all_objects.filter(pk__in=reports)
+        .exclude(description="")
+        .values_list("pk", flat=True)
+    }
+    for report_pk, vote_pk in Report.available_objects.filter(
+        Q(note_for_report_id__in=reports) | Q(note_for_vote_id__in=votes)
+    ).values_list("note_for_report_id", "note_for_vote_id"):
+        noted.add(report_entry_id(report_pk) if report_pk else vote_entry_id(vote_pk))
+    return {a: entry for a, entry in targets.items() if entry not in noted}
+
+
+@_fresh_reads
+def add_note(
+    writer: Writer,
+    entry_id: str,
+    note: str,
+    *,
+    client_key: uuid.UUID | None,
+    now: datetime | None = None,
+) -> FaultResult:
+    """A note added to the caller's claim after it was sent (`addMyAssetNote`,
+    product spec 1.1a): a `NOTE` row naming the claim, which no rule, count or time
+    reads. `NOTE_REJECTED` or `NOTE_HELD` as for a note sent with a claim, `CHANGED`
+    when `note_targets` no longer names this claim, `ALREADY_SENT` when it has a note
+    already."""
+    kind, pk = parse_entry_id(entry_id)
+    if writer.user_id is None:
+        raise FaultInputError("Only a signed-in user adds a note.")
+    note = notes.tidy(note)
+    if not note:
+        raise FaultInputError("The note is empty.")
+    claim_id = report_entry_id(uuid.UUID(pk)) if kind == "r" else vote_entry_id(int(pk))
+    with transaction.atomic():
+        who = _start(writer)
+        if isinstance(who, FaultResult):
+            return who
+        if (earlier := _replay(who, client_key, claim_id)) is not None:
+            return earlier
+        if error := _note_error(who.user_id, note, _now(now)):
+            return FaultResult(error=error)
+        row = _entry_place(kind, pk, writer.user_id)
+        if row is None:
+            return _changed()
+        asset_id, issue_id = row
+        if _visible_unit(asset_id) is None:
+            return FaultResult(error=ERR.UNIT_GONE)
+        if _entry_place(kind, pk, writer.user_id) != row:
+            return _changed()
+        now = _now(now)
+        _apply_due_close(asset_id, who.flag_on, now, alert=True)
+        place = dict(asset_id=asset_id, issue_id=issue_id)
+        if _note_of(kind, pk) is not None:
+            return FaultResult(outcome=OUT.ALREADY_SENT, **place)
+        if note_targets(writer.user_id, [asset_id], now).get(asset_id) != claim_id:
+            return _changed(**place)
+        if _limit_reached(who, False, now):
+            return FaultResult(error=ERR.LIMIT_REACHED, **place)
+        link = "note_for_report_id" if kind == "r" else "note_for_vote_id"
+        added = Report.objects.create(
+            type=ReportType.NOTE,
+            reporter_id=writer.user_id,
+            source=who.source,
+            description=note,
+            client_key=client_key,
+            occurred_at=now,
+            **place,
+            **{link: pk},
+        )
+        return FaultResult(
+            outcome=OUT.SENT_TO_MODERATORS if issue_id is None else OUT.RECORDED,
+            entry_id=report_entry_id(added.pk),
+            joined_existing=issue_id is not None,
+            **place,
+        )
+
+
+@_fresh_reads
+def remove_note(
+    writer: Writer, entry_id: str, *, now: datetime | None = None
+) -> FaultResult:
+    """ "Remove my note" (`removeMyAssetNote`), by the claim's entry ID or the note's
+    own. The writer may always do it: also while reporting is paused, notes are off
+    or the account is blocked. The claim still counts; the text is kept but served
+    to nobody. "Not found", "not yours" and "no note" answer alike (`CHANGED`)."""
+    kind, pk = parse_entry_id(entry_id)
+    if writer.user_id is None:
+        raise FaultInputError("Only a signed-in user removes their own note.")
+    with transaction.atomic():
+        _lock(LOCK_USER, writer.user_id)
+        row = _entry_place(kind, pk, writer.user_id)
+        if row is None:
+            return _changed()
+        asset_id, issue_id = row
+        _lock(LOCK_ASSET, asset_id)
+        note = _note_of(kind, pk)
+        if _entry_place(kind, pk, writer.user_id) != row or note is None:
+            return _changed()
+        if note.note_removed_at is None:
+            note.note_removed_at = _now(now)
+            note.save(update_fields=["note_removed_at"])
+        return FaultResult(
+            outcome=OUT.RECORDED,
+            issue_id=issue_id,
+            entry_id=entry_id,
+            asset_id=asset_id,
+        )
+
+
+def _riders_see(note: Report, asset: Asset, issue: Issue | None) -> bool:
+    """Whether riders other than the writer are shown this note now."""
+    if issue is not None and issue.state == IssueState.DISMISSED:
+        return False
+    state, _ = notes.seen_by(
+        text=note.description,
+        removed=note.note_removed_at is not None,
+        hidden=note.note_hidden_at is not None,
+        team_claim=issue is None,
+        notes_on=notes_enabled(),
+        withheld=notes.withheld(
+            issue_open=issue is not None and issue.state in OPEN_ISSUE_STATES,
+            step_free=REGISTRY[asset.asset_type].step_free,
+            says_works=_says_works(note),
+        ),
+        is_writer=False,
+        moderator=False,
+    )
+    return state is notes.NoteState.SHOWN
+
+
+@_fresh_reads
+def flag_note(
+    writer: Writer,
+    entry_id: str,
+    reason: FlagReason,
+    *,
+    now: datetime | None = None,
+) -> FaultResult:
+    """`flagAssetNote`: an account at least a day old and not blocked, once per note,
+    never its own, at most `FLAGS_PER_DAY` a day (moderators excepted); also while
+    reporting is paused. Every flag lists the note under To review. One
+    `PERSONAL_INFO` flag, or flags from two accounts, hide it at once until a
+    moderator decides; a note a moderator reviewed is never hidden by flags again. A
+    flag is never a vote."""
+    kind, pk = parse_entry_id(entry_id)
+    if writer.user_id is None:
+        raise FaultInputError("Only a signed-in user flags a note.")
+    reason = FlagReason(reason)
+    with transaction.atomic():
+        who = _start(writer, paused_ok=True)
+        if isinstance(who, FaultResult):
+            return who
+        if lifecycle.is_new_account(who.first_seen, _now(now)):  # type: ignore[arg-type]
+            return FaultResult(error=ERR.ACCOUNT_TOO_NEW)
+        row = _entry_place(kind, pk)
+        if row is None:
+            return _changed()
+        asset_id, issue_id = row
+        asset = _visible_unit(asset_id)
+        if asset is None:
+            return FaultResult(error=ERR.UNIT_GONE)
+        note = _note_of(kind, pk)
+        if _entry_place(kind, pk) != row or note is None or note.is_removed:
+            return _changed()
+        now = _now(now)
+        done = FaultResult(
+            outcome=OUT.RECORDED,
+            issue_id=issue_id,
+            entry_id=entry_id,
+            asset_id=asset_id,
+        )
+        flags = ReportFlag.objects.filter(report=note)
+        # before the visibility check: a retry of the flag that hid it is not a change
+        if flags.filter(user_id=writer.user_id).exists():
+            return replace(done, outcome=OUT.ALREADY_SENT)
+        issue = Issue.objects.filter(pk=issue_id).first()
+        if note.reporter_id == writer.user_id or not _riders_see(note, asset, issue):
+            return _changed(asset_id=asset_id, issue_id=issue_id)
+        today = ReportFlag.objects.filter(user_id=writer.user_id, created__gt=now - DAY)
+        if who.rider and today.count() >= lifecycle.FLAGS_PER_DAY:
+            return FaultResult(error=ERR.LIMIT_REACHED, asset_id=asset_id)
+        ReportFlag.objects.create(
+            report=note, user_id=writer.user_id, reason=reason, created=now
+        )
+        # seam for the Telegram messages (a note's first flag, hidden by flags)
+        if note.reviewed_at is None and note.note_hidden_at is None:
+            accounts = {
+                a or key for a, key in flags.values_list("user", "unlinked_key")
+            }
+            if (
+                reason == FlagReason.PERSONAL_INFO
+                or len(accounts) >= lifecycle.FLAG_ACCOUNTS_TO_HIDE
+            ):
+                note.note_hidden_at = now
+                note.save(update_fields=["note_hidden_at"])
+        return done
+
+
+@_fresh_reads
+def moderate_entry(
+    writer: Writer,
+    entry_id: str,
+    *,
+    hide_note: bool | None = None,
+    now: datetime | None = None,
+) -> FaultResult:
+    """`moderateAssetEntry` and Django admin, moderators only: hide the entry's note
+    or keep (restore) it, either way marking it reviewed; and mark a team claim seen,
+    which needs no `hide_note`. A note its writer undid or removed is decided the same
+    way if it was flagged or hidden (an undone added note by its own entry ID).
+    `CHANGED` otherwise for an undone claim or a removed note, and for a missing note
+    or an unknown entry."""
+    kind, pk = parse_entry_id(entry_id)
+    with transaction.atomic():
+        who = _start_moderator(writer)
+        if isinstance(who, FaultResult):
+            return who
+        row = _entry_place(kind, pk)
+        if row is None:
+            return _changed()
+        asset_id, issue_id = row
+        _lock(LOCK_ASSET, asset_id)
+        model = Report if kind == "r" else Vote
+        claim = model.all_objects.get(pk=pk)
+        if _entry_place(kind, pk) != row:
+            return _changed()
+        note = None if hide_note is None else _note_of(kind, pk)
+        taken_back = claim.is_removed or (
+            note is not None and (note.is_removed or note.note_removed_at is not None)
+        )
+        # taking back a note that was flagged or hidden does not end its review
+        decidable = note is not None and (
+            note.note_hidden_at is not None or note.flags.exists()
+        )
+        if taken_back and not decidable:
+            return _changed(asset_id=asset_id, issue_id=issue_id)
+        now = _now(now)
+        team = kind == "r" and issue_id is None and claim.type == ReportType.RESOLUTION
+        if hide_note is None and not team:
+            raise FaultInputError("Say whether to hide the note.")
+        result = FaultResult(
+            outcome=OUT.RECORDED,
+            issue_id=issue_id,
+            entry_id=entry_id,
+            asset_id=asset_id,
+        )
+        if hide_note is not None:
+            if note is None:
+                return _changed(asset_id=asset_id, issue_id=issue_id)
+            if not hide_note:
+                note.note_hidden_at = note.note_hidden_by_id = None
+            else:
+                note.note_hidden_at = note.note_hidden_at or now
+                note.note_hidden_by_id = who.user_id
+            note.reviewed_at = now
+            note.save(update_fields=["note_hidden_at", "note_hidden_by", "reviewed_at"])
+        if team:
+            Report.all_objects.filter(pk=pk).update(reviewed_at=now)
+        return result
 
 
 # -- adding a unit (build notes 5.5) ---------------------------------------------------
@@ -1534,6 +2084,7 @@ def _report_new_unit(
     client_key: uuid.UUID | None,
     problem: str,
     label_seen: str,
+    note: str,
     now: datetime | None,
 ) -> FaultResult:
     """Steps 3 to 6 of build notes 5.5, after the replay check. An exact hidden
@@ -1588,6 +2139,7 @@ def _report_new_unit(
         problem=problem,
         label_seen=label_seen,
         location_hint=unit.location_hint,
+        note=note,
         now=now,
     )
     if result.error is not None:

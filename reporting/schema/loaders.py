@@ -5,11 +5,12 @@ Every resolver reads issues through `public_issues()` and units through
 `operation.schema.scalars.visible_units()`, so no path returns a dismissed issue or a
 hidden unit. Entries come from `board.load_entries` (live rows only); the API drops
 hold rows and never returns the writer of any row, only whether it is the viewer's.
-Each loader batches a whole board into a fixed number of queries.
+Who reads a note's text is decided by `services.notes.seen_by`, from the facts one
+loader gathers. Each loader batches a whole board into a fixed number of queries.
 """
 
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
@@ -17,13 +18,15 @@ from typing import Any
 
 from asgiref.sync import sync_to_async
 from django.db.models import Max, OuterRef, Q, QuerySet, Subquery
+from django.utils import timezone
 from strawberry.dataloader import DataLoader
 
+from operation.asset_classes import REGISTRY
 from operation.models import Asset
 from operation.schema.scalars import visible_units
-from reporting.enums import IssueState, ReportType
-from reporting.models import Issue, Report, Resolution, Vote
-from reporting.services import board, faults, lifecycle
+from reporting.enums import OPEN_ISSUE_STATES, IssueState, ReportType
+from reporting.models import Issue, Report, ReportFlag, Resolution, Vote
+from reporting.services import board, faults, lifecycle, notes
 from reporting.services.lifecycle import Entry, EntryKind
 
 
@@ -94,6 +97,115 @@ def _load_texts(keys: list[str]) -> list[tuple[str, str]]:
         texts.get(key[2:], ("", "")) if key.startswith("r:") else ("", "")
         for key in keys
     ]
+
+
+_NOTE_FIELDS = (
+    "pk",
+    "description",
+    "occurred_at",
+    "reporter_id",
+    "note_hidden_at",
+    "note_removed_at",
+    "is_removed",
+)
+
+
+@dataclass(frozen=True)
+class NoteFacts:
+    """One entry's note (its claim's own, or one added later) and its flags: what
+    `notes.seen_by` needs, whoever asks. The writer and flaggers never leave."""
+
+    text: str = ""
+    at: datetime | None = None
+    writer_id: int | None = None
+    removed: bool = False
+    hidden: bool = False
+    team_claim: bool = False
+    withheld: bool = False
+    notes_on: bool = False
+    # (reason, how many), by reason
+    flags: tuple[tuple[str, int], ...] = ()
+    flagged_by: frozenset[int] = frozenset()
+
+
+def _load_notes(keys: list[str]) -> list[NoteFacts]:
+    """At most five queries for any number of entries."""
+    reports = [k[2:] for k in keys if k.startswith("r:")]
+    votes = [k[2:] for k in keys if k.startswith("v:")]
+    # entry ID -> (issue state, unit class, says works); and its note's row
+    claims: dict[str, tuple[str | None, str, bool]] = {}
+    rows: dict[str, dict] = {}
+    # all rows: the moderators' list names undone claims and notes (their text is
+    # removed, so served to nobody)
+    for row in Report.all_objects.filter(pk__in=reports).values(
+        *_NOTE_FIELDS, "type", "issue__state", "asset__asset_type"
+    ):
+        entry_id = board.report_entry_id(row["pk"])
+        works = row["type"] == ReportType.RESOLUTION
+        claims[entry_id] = (row["issue__state"], row["asset__asset_type"], works)
+        if row["description"]:
+            rows[entry_id] = row
+    for row in Vote.available_objects.filter(pk__in=votes).values(
+        "pk", "is_upvote", "report__issue__state", "report__asset__asset_type"
+    ):
+        claims[board.vote_entry_id(row["pk"])] = (
+            row["report__issue__state"],
+            row["report__asset__asset_type"],
+            not row["is_upvote"],
+        )
+    for row in Report.available_objects.filter(
+        Q(note_for_report_id__in=reports) | Q(note_for_vote_id__in=votes)
+    ).values(*_NOTE_FIELDS, "note_for_report_id", "note_for_vote_id"):
+        entry_id = board.claim_entry_id(
+            row["pk"], row["note_for_report_id"], row["note_for_vote_id"]
+        )
+        rows.setdefault(entry_id, row)  # the claim's own note comes first
+    flags: dict[uuid.UUID, list[tuple[str, int | None]]] = defaultdict(list)
+    for report_id, reason, user_id in ReportFlag.objects.filter(
+        report_id__in=[row["pk"] for row in rows.values()]
+    ).values_list("report_id", "reason", "user_id"):
+        flags[report_id].append((reason, user_id))
+    notes_on = faults.notes_enabled() if rows else False
+    out = []
+    for key in keys:
+        row, claim = rows.get(key), claims.get(key)
+        if row is None or claim is None:
+            out.append(NoteFacts())
+            continue
+        state, asset_type, works = claim
+        mine = flags.get(row["pk"], [])
+        reasons = Counter(reason for reason, _ in mine)
+        out.append(
+            NoteFacts(
+                text=row["description"],
+                at=row["occurred_at"],
+                writer_id=row["reporter_id"],
+                removed=row["note_removed_at"] is not None or row["is_removed"],
+                hidden=row["note_hidden_at"] is not None,
+                team_claim=state is None,
+                withheld=notes.withheld(
+                    issue_open=state in OPEN_ISSUE_STATES,
+                    step_free=REGISTRY[asset_type].step_free,
+                    says_works=works,
+                ),
+                notes_on=notes_on,
+                flags=tuple(sorted(reasons.items())),
+                flagged_by=frozenset(user for _, user in mine if user is not None),
+            )
+        )
+    return out
+
+
+def _load_note_targets(keys: list[tuple[int, int]]) -> list[str | None]:
+    by_user: dict[int, list[int]] = defaultdict(list)
+    for user_id, asset_id in keys:
+        by_user[user_id].append(asset_id)
+    now = timezone.now()
+    found = {
+        user_id: faults.note_targets(user_id, asset_ids, now)
+        for user_id, asset_ids in by_user.items()
+    }
+    return [found[user_id].get(asset_id) for user_id, asset_id in keys]
 
 
 _SHOWN_ISSUE = Q(issue__isnull=True) | ~Q(issue__state=IssueState.DISMISSED)
@@ -208,6 +320,14 @@ async def batch_load_texts(keys: list[str]) -> list[tuple[str, str]]:
     return await sync_to_async(_load_texts)(keys)
 
 
+async def batch_load_notes(keys: list[str]) -> list[NoteFacts]:
+    return await sync_to_async(_load_notes)(keys)
+
+
+async def batch_load_note_targets(keys: list[tuple[int, int]]) -> list[str | None]:
+    return await sync_to_async(_load_note_targets)(keys)
+
+
 async def batch_load_viewer_claims(
     keys: list[tuple[int, int]],
 ) -> list[ViewerClaims]:
@@ -225,4 +345,8 @@ ReportingContextLoaders: dict[str, DataLoader[Any, Any]] = {
     "texts_loader": DataLoader(load_fn=batch_load_texts),
     # (user ID, asset ID) -> ViewerClaims
     "viewer_claims_loader": DataLoader(load_fn=batch_load_viewer_claims),
+    # entry ID -> NoteFacts
+    "note_loader": DataLoader(load_fn=batch_load_notes),
+    # (user ID, asset ID) -> the entry ID a note may be added to, or None
+    "note_target_loader": DataLoader(load_fn=batch_load_note_targets),
 }

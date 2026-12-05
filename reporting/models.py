@@ -7,6 +7,7 @@ from model_utils.models import SoftDeletableModel, TimeStampedModel, UUIDModel
 from reporting.enums import (
     OPEN_ISSUE_STATES,
     DismissReason,
+    FlagReason,
     IssueSeverity,
     IssueState,
     ReportSource,
@@ -26,8 +27,8 @@ PROBLEM_MAX_LENGTH = 32
 # replay checks and limits use `all_objects`. New NOT NULL columns carry
 # db_default, so a pod still on the old code can insert during a rollout.
 #
-# Deleting an account unlinks its reports, votes and resolutions: the user becomes
-# null and `unlinked_key` stands in for it (`faults.unlink_account`, from
+# Deleting an account unlinks its reports, votes, resolutions and flags: the user
+# becomes null and `unlinked_key` stands in for it (`faults.unlink_account`, from
 # `reporting.signals`).
 
 
@@ -87,9 +88,9 @@ class Issue(TimeStampedModel, UUIDModel):
 
 
 class Report(TimeStampedModel, UUIDModel, SoftDeletableModel):
-    """A claim that opens an issue, a team claim, a claim with typed text, or a
-    system or moderator row (auto close, dismissal, hold). Every other claim is a
-    `Vote`. `is_removed` means retracted."""
+    """A claim that opens an issue, a team claim, a claim with typed text, a note
+    added after a claim (`NOTE`), or a system or moderator row (auto close,
+    dismissal, hold). Every other claim is a `Vote`. `is_removed` means retracted."""
 
     asset = models.ForeignKey(
         to="operation.Asset",
@@ -118,7 +119,8 @@ class Report(TimeStampedModel, UUIDModel, SoftDeletableModel):
     # The rules' stand-in for a deleted account: random, one per account and station.
     # Never shown or served.
     unlinked_key = models.UUIDField(null=True, blank=True, default=None, editable=False)
-    # The public note (1b); at most 280, enforced by the service.
+    # The public note: at most 280 characters and filtered, enforced by the service
+    # (`services/notes.py`). Hidden and removed notes keep it; it is only withheld.
     description = models.TextField(default="")
     type = models.TextField(choices=ReportType.choices)
     medias = models.ManyToManyField(
@@ -156,8 +158,39 @@ class Report(TimeStampedModel, UUIDModel, SoftDeletableModel):
     # Serves the daily limit of new issues.
     opened_issue = models.BooleanField(default=False, db_default=False)
     client_key = models.UUIDField(null=True, blank=True, default=None)
-    # Set when a moderator marks a team claim seen.
+    # Set when a moderator marks a team claim seen, or hides or keeps this row's
+    # note. A reviewed note is never hidden by flags again.
     reviewed_at = models.DateTimeField(null=True, blank=True, default=None)
+    # The note is hidden from riders: by a moderator (`note_hidden_by`), or by flags
+    # or the deletion of its account (nobody).
+    note_hidden_at = models.DateTimeField(null=True, blank=True, default=None)
+    note_hidden_by = models.ForeignKey(
+        to="common.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        default=None,
+        related_name="+",
+    )
+    # "Remove my note": the text is served to nobody afterwards.
+    note_removed_at = models.DateTimeField(null=True, blank=True, default=None)
+    # Which claim a `NOTE` row's text belongs to: exactly one of the two.
+    note_for_report = models.ForeignKey(
+        to="self",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        default=None,
+        related_name="+",
+    )
+    note_for_vote = models.ForeignKey(
+        to="reporting.Vote",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        default=None,
+        related_name="+",
+    )
 
     class Meta:
         constraints = [
@@ -178,6 +211,74 @@ class Report(TimeStampedModel, UUIDModel, SoftDeletableModel):
                 | models.Q(source__in=[ReportSource.SYSTEM, ReportSource.ADMIN]),
                 name="%(app_label)s_%(class)s_reporter_or_unlinked",
             ),
+            # A `NOTE` row belongs to one claim, and no other row to any.
+            models.CheckConstraint(
+                condition=models.Q(
+                    type=ReportType.NOTE,
+                    note_for_report__isnull=False,
+                    note_for_vote__isnull=True,
+                )
+                | models.Q(
+                    type=ReportType.NOTE,
+                    note_for_report__isnull=True,
+                    note_for_vote__isnull=False,
+                )
+                | models.Q(
+                    ~models.Q(type=ReportType.NOTE),
+                    note_for_report__isnull=True,
+                    note_for_vote__isnull=True,
+                ),
+                name="%(app_label)s_%(class)s_note_has_one_claim",
+            ),
+            # One note per claim; an undone one does not count.
+            models.UniqueConstraint(
+                fields=["note_for_report"],
+                condition=models.Q(note_for_report__isnull=False, is_removed=False),
+                name="%(app_label)s_%(class)s_one_note_per_report",
+            ),
+            models.UniqueConstraint(
+                fields=["note_for_vote"],
+                condition=models.Q(note_for_vote__isnull=False, is_removed=False),
+                name="%(app_label)s_%(class)s_one_note_per_vote",
+            ),
+        ]
+
+
+class ReportFlag(TimeStampedModel):
+    """One account's flag on one note (`report` is the row holding the text). A table
+    of its own, so a flag can never count as a vote."""
+
+    report = models.ForeignKey(
+        to="reporting.Report",
+        on_delete=models.PROTECT,
+        related_name="flags",
+    )
+    # Null only for a deleted account's flags, which carry `unlinked_key`, so they
+    # still count as another account.
+    user = models.ForeignKey(
+        to="common.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+    )
+    unlinked_key = models.UUIDField(null=True, blank=True, default=None, editable=False)
+    reason = TextChoicesField(max_length=16, choices_enum=FlagReason)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["report", "user"],
+                name="%(app_label)s_%(class)s_unique_report_user",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(user__isnull=False)
+                | models.Q(unlinked_key__isnull=False),
+                name="%(app_label)s_%(class)s_user_or_unlinked",
+            ),
+        ]
+        indexes = [
+            # The daily limit.
+            models.Index(fields=["user", "created"], name="reporting_flag_user_at"),
         ]
 
 

@@ -1,5 +1,6 @@
 from django.contrib import admin
 
+from common.deletion import keeping_notes
 from common.models import (
     Clearance,
     FeatureFlag,
@@ -135,6 +136,16 @@ class UserAdmin(admin.ModelAdmin):
         "is_blocked",
     ]
     actions = ["unlink_telegram", "unblock"]
+
+    # Deleting an account hides its equipment notes (`reporting.signals`) unless the
+    # confirmation page's choice says to keep them (templates/admin/common/user/).
+    def delete_model(self, request, obj) -> None:
+        with keeping_notes(request.POST.get("keep_equipment_notes") == "1"):
+            super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset) -> None:
+        with keeping_notes(request.POST.get("keep_equipment_notes") == "1"):
+            super().delete_queryset(request, queryset)
 
     @admin.action(
         description="Unblock (entries retracted by “retract all” stay retracted)",

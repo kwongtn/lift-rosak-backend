@@ -1,4 +1,3 @@
-from datetime import timedelta
 from typing import Any
 
 from advanced_filters.admin import AdminAdvancedFiltersMixin
@@ -6,7 +5,7 @@ from django import forms
 from django.contrib import messages
 from django.contrib.admin import SimpleListFilter, helpers
 from django.contrib.gis import admin
-from django.db.models import Field, Q, QuerySet
+from django.db.models import Field, QuerySet
 from django.http import HttpRequest
 from django.template.response import TemplateResponse
 from django.utils import timezone
@@ -35,7 +34,7 @@ NAME_DETAILS = frozenset(
 
 
 class AssetToReviewFilter(SimpleListFilter):
-    """ "To review" (build notes 4.5). A team mark's age comes from the rules
+    """ "To review" (build notes 4.5). A team mark's age comes from `reporting`
     (function-local: operation -> reporting, admin only)."""
 
     title = "to review"
@@ -54,19 +53,13 @@ class AssetToReviewFilter(SimpleListFilter):
         ]
 
     def queryset(self, request: HttpRequest, queryset: QuerySet[Any]) -> QuerySet[Any]:
-        from reporting.services.lifecycle import TEAM_MARK_REVIEW_DAYS
-
         if self.value() == "unverified":
             # hidden ones (withdrawn, nothing left to check) are not listed
             return queryset.filter(is_verified=False, is_hidden=False)
         if self.value() == "team_mark":
-            now = timezone.now()
-            old = now - timedelta(days=TEAM_MARK_REVIEW_DAYS)
-            return queryset.filter(status=AssetStatus.UNDER_MAINTENANCE).filter(
-                Q(status_changed_at__lt=old)
-                | Q(status_changed_at=None)
-                | Q(status_expected_back_on__lt=now.date())
-            )
+            from reporting.services.board import team_marks_to_review
+
+            return queryset.filter(team_marks_to_review(timezone.now()))
         return queryset
 
 

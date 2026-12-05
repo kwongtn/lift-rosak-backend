@@ -10,18 +10,20 @@ from django.template.response import TemplateResponse
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
+from django.utils.text import Truncator
 
 from reporting.enums import OPEN_ISSUE_STATES, DismissReason, ReportType
 from reporting.models import (
     Issue,
     Report,
+    ReportFlag,
     ReportMedia,
     ReportResolution,
     Resolution,
     Vote,
 )
 from reporting.services import faults, lifecycle
-from reporting.services.board import report_entry_id
+from reporting.services.board import claim_entry_id, pending_flags, report_entry_id
 from reporting.services.faults import Writer
 
 
@@ -144,6 +146,16 @@ class ReportResolutionStackedInline(LockedAdminMixin, admin.StackedInline):
     model = ReportResolution
 
 
+class ReportFlagInline(LockedAdminMixin, admin.TabularInline):
+    """The flags on this row's note: needs `reporting.view_reportflag`."""
+
+    model = ReportFlag
+    fields = ["created", "reason", "user_account"]
+    readonly_fields = ["created", "user_account"]
+    ordering = ["created", "id"]
+    user_account = _account_column("user", "Flagged by")
+
+
 class ModerationPermissions:
     """The moderation actions' own permissions (`Issue.Meta.permissions`); none
     depends on the change permission, which the locked pages never grant."""
@@ -262,9 +274,14 @@ class ReportToReviewFilter(admin.SimpleListFilter):
     parameter_name = "to_review"
 
     def lookups(self, request: HttpRequest, model_admin: Any) -> list[tuple[str, str]]:
-        return [("team_claims", "Team claims not yet seen")]
+        return [
+            ("team_claims", "Team claims not yet seen"),
+            ("flagged_notes", "Flagged notes not yet reviewed"),
+        ]
 
     def queryset(self, request: HttpRequest, queryset: QuerySet[Any]) -> QuerySet[Any]:
+        if self.value() == "flagged_notes":
+            return queryset.filter(pk__in=pending_flags().values("report_id"))
         if self.value() == "team_claims":
             # "works" on a team-marked unit with nothing open (no issue)
             return queryset.filter(
@@ -283,10 +300,16 @@ class ReportAdmin(
     inlines = [
         ReportMediaStackedInline,
         VoteStackedInline,
+        ReportFlagInline,
     ]
     account_field = "reporter"
     reporter_account = _account_column("reporter", "Reporter")
-    actions = ["mark_team_claims_seen", "retract_all_and_block"]
+    actions = [
+        "mark_team_claims_seen",
+        "hide_note",
+        "keep_note",
+        "retract_all_and_block",
+    ]
     list_display = [
         "id",
         "occurred_at",
@@ -294,6 +317,7 @@ class ReportAdmin(
         "asset",
         "issue",
         "problem",
+        "note",
         "source",
         "reporter_account",
         "from_moderator",
@@ -305,9 +329,63 @@ class ReportAdmin(
         "source",
         "from_moderator",
         "is_removed",
+        # "Not empty": the hidden notes
+        ("note_hidden_at", admin.EmptyFieldListFilter),
     ]
     list_select_related = ["asset", "issue", "reporter"]
     ordering = ["-occurred_at", "-created"]
+
+    @admin.display(description="Note", ordering="description")
+    def note(self, obj: Report) -> str:
+        if not obj.description:
+            return "-"
+        if obj.note_removed_at:
+            return "Removed by its writer"
+        hidden = "Hidden: " if obj.note_hidden_at else ""
+        return hidden + Truncator(obj.description).chars(80)
+
+    @admin.action(description="Hide note", permissions=["moderate_issue"])
+    def hide_note(self, request: HttpRequest, queryset: QuerySet[Any]) -> None:
+        self._moderate_notes(request, queryset, hide=True)
+
+    @admin.action(
+        description="Keep note showing (restores a hidden one)",
+        permissions=["moderate_issue"],
+    )
+    def keep_note(self, request: HttpRequest, queryset: QuerySet[Any]) -> None:
+        self._moderate_notes(request, queryset, hide=False)
+
+    def _moderate_notes(
+        self, request: HttpRequest, queryset: QuerySet[Any], *, hide: bool
+    ) -> None:
+        rows = list(queryset)
+        done = 0
+        for row in rows:
+            # an undone note is named by its own row: its claim may have a new one
+            entry_id = (
+                report_entry_id(row.pk)
+                if row.is_removed
+                else claim_entry_id(
+                    row.pk, row.note_for_report_id, row.note_for_vote_id
+                )
+            )
+            result = faults.moderate_entry(Writer.admin(), entry_id, hide_note=hide)
+            if result.error is None:
+                done += 1
+                self.log_change(
+                    request, row, "Hid the note." if hide else "Kept the note showing."
+                )
+        notes = _count(done, "note")
+        self.message_user(
+            request, f"Hid {notes}." if hide else f"Kept {notes} showing."
+        )
+        if left := len(rows) - done:
+            self.message_user(
+                request,
+                f"{_count(left, 'selected report')} "
+                f"{'has' if left == 1 else 'have'} no note to act on.",
+                messages.WARNING,
+            )
 
     def account_ids(self, queryset: QuerySet[Any]) -> set[int]:
         return set(

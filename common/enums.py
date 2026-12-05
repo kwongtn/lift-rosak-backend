@@ -55,3 +55,5 @@ class FeatureFlagType(models.TextChoices):
     IMAGE_UPLOAD = "IMAGE_UPLOAD"
     # Riders' reports and votes on station equipment. A missing row means off.
     ASSET_FAULTS = "ASSET_FAULTS"
+    # Public notes on those reports and votes. A missing row means off.
+    ASSET_NOTES = "ASSET_NOTES"

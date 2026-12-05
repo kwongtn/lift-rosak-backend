@@ -13,6 +13,8 @@ class ReportType(models.TextChoices):
     DISMISS = "DISMISS"
     # "a removal would have closed this": system rows, never retracted or returned
     HOLD = "HOLD"
+    # a note added after its claim (product spec 1.1a): no rule, count or time reads it
+    NOTE = "NOTE"
 
 
 class ReportSource(models.TextChoices):
@@ -30,6 +32,27 @@ class VoteSource(models.TextChoices):
 class DismissReason(models.TextChoices):
     INVALID = "INVALID"
     DUPLICATE = "DUPLICATE"
+
+
+class FlagReason(models.TextChoices):
+    """Why a rider flagged a note (`NoteFlagReason`)."""
+
+    # names or describes a person: one such flag hides the note
+    PERSONAL_INFO = "PERSONAL_INFO"
+    ABUSE = "ABUSE"
+    SPAM = "SPAM"
+    WRONG = "WRONG"
+
+
+class ModerationReason(models.TextChoices):
+    """Why something is under To review (`assetModerationQueue`); not a column."""
+
+    FLAGGED_NOTE = "FLAGGED_NOTE"
+    TEAM_MARK_CLAIM = "TEAM_MARK_CLAIM"
+    NEEDS_REVIEW = "NEEDS_REVIEW"
+    STATUS_UNKNOWN = "STATUS_UNKNOWN"
+    NEW_UNIT = "NEW_UNIT"
+    OLD_TEAM_MARK = "OLD_TEAM_MARK"
 
 
 class IssueSeverity(models.TextChoices):
@@ -78,14 +101,14 @@ class AssetReportOutcome(models.TextChoices):
 
 
 class AssetReportError(models.TextChoices):
-    """Why a write wrote nothing (`AssetReportResult.error`); not a column.
-    NOTE_REJECTED is the only note error before notes arrive (1b)."""
+    """Why a write wrote nothing (`AssetReportResult.error`); not a column."""
 
     SIMILAR_UNIT = "SIMILAR_UNIT"
     PROBLEM_REQUIRED = "PROBLEM_REQUIRED"
     NOTE_REJECTED = "NOTE_REJECTED"
+    NOTE_HELD = "NOTE_HELD"  # a note of the writer's is hidden
     LIMIT_REACHED = "LIMIT_REACHED"
-    ACCOUNT_TOO_NEW = "ACCOUNT_TOO_NEW"  # 1b, flags
+    ACCOUNT_TOO_NEW = "ACCOUNT_TOO_NEW"  # flags
     UNDO_EXPIRED = "UNDO_EXPIRED"
     UNDO_REFUSED = "UNDO_REFUSED"
     UNIT_GONE = "UNIT_GONE"

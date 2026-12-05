@@ -49,6 +49,8 @@ TEAM_MARK_REVIEW_DAYS = 14
 NOTE_MAX_LENGTH = 280
 FLAGS_PER_DAY = 10
 FLAG_ACCOUNTS_TO_HIDE = 2
+# after a note of theirs is hidden, an account's notes are refused this long
+NOTE_HOLD_HOURS = 24
 
 # the escalator problem code in `operation.asset_classes`
 STOPPED = "STOPPED"

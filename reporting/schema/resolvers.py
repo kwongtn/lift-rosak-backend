@@ -1,5 +1,6 @@
-"""Root queries of the equipment fault API (build notes 6, phase 1a). Anyone may run
-them, signed in or not; the viewer's fields are filled only for a signed-in viewer.
+"""Root queries of the equipment fault API (build notes 6). Anyone may run them,
+signed in or not; the viewer's fields are filled only for a signed-in viewer. The
+moderators' list is in `moderation.py`.
 
 A board (`unitBoard`, `similarAssets`) is one sync read of the units and their issues
 (three queries), then the loaders batch every issue's entries and the viewer's claims,
@@ -113,11 +114,13 @@ def _could_show_a_problem(at: datetime) -> Q:
 def _board(
     units: QuerySet[Asset], at: datetime, *, problems_only: bool = False
 ) -> list[UnitStatus]:
-    """Three queries: the units, their open and recently closed issues, and each
-    unit's latest closed issue."""
+    """Four queries: the units, their stations' lines, their open and recently
+    closed issues, and each unit's latest closed issue."""
     if problems_only:
         units = units.filter(_could_show_a_problem(at))
-    assets = list(units.select_related("station", "line"))
+    assets = list(
+        units.select_related("station", "line").prefetch_related("station__lines")
+    )
     ids = [asset.pk for asset in assets]
     shown_since = at - timedelta(days=lifecycle.QUIET_CLOSE_SHOWN_DAYS)
     issues = list(
@@ -304,8 +307,13 @@ def asset_classes() -> List[AssetClass]:
     ]
 
 
+def _switches() -> tuple[bool, bool]:
+    return faults.assets_enabled(), faults.notes_enabled()
+
+
 async def asset_rules() -> AssetRules:
-    return AssetRules(enabled=await sync_to_async(faults.assets_enabled)())
+    enabled, notes_enabled = await sync_to_async(_switches)()
+    return AssetRules(enabled=enabled, notes_enabled=notes_enabled)
 
 
 async def can_moderate_assets(info: Info) -> bool:

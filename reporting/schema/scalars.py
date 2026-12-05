@@ -1,10 +1,11 @@
-"""Types of the equipment fault API (build notes 6, phase 1a).
+"""Types of the equipment fault API (build notes 6, phases 1a and 1b).
 
 Plain Strawberry types built by the resolvers, never auto-mapped from a model or from
 the rules' dataclasses: no field can reach `Report.reporter`, `Vote.user` or a user ID
 held by `lifecycle.Entry`, `Evaluation` or `Phase` (they leave as counts and as
 `isMine`). Fields that depend on the viewer read `info.context.user`; the moderators'
-fields (`needsReview`, `labelSeen`, `locationHint`) are null for everyone else.
+fields (`needsReview`, `labelSeen`, `locationHint`, `flags`) are null for everyone
+else.
 """
 
 import uuid
@@ -28,10 +29,12 @@ from reporting.schema.enums import (
     IssueResolution,
     IssueSeverity,
     IssueState,
+    NoteFlagReason,
+    NoteState,
     UnitStatusCode,
 )
-from reporting.schema.loaders import IssueLog
-from reporting.services import faults, lifecycle
+from reporting.schema.loaders import IssueLog, NoteFacts
+from reporting.services import faults, lifecycle, notes
 from reporting.services.lifecycle import Entry, EntryKind
 
 MAX_ENTRIES = 200
@@ -47,11 +50,12 @@ def viewer_id(info: Info) -> int | None:
 
 
 async def viewer_is_moderator(info: Info) -> bool:
-    """The `ASSET_MODERATOR` clearance, looked up once per request."""
-    user_id = viewer_id(info)
-    if user_id is None:
+    """The `ASSET_MODERATOR` clearance, looked up once per request. A blocked
+    account is not a moderator."""
+    user = info.context.user
+    if not user or user.is_blocked:
         return False
-    return await _loaders(info)["moderator_loader"].load(user_id)
+    return await _loaders(info)["moderator_loader"].load(user.pk)
 
 
 @strawberry.type
@@ -74,8 +78,8 @@ class AssetClass:
 
 @strawberry.type
 class AssetRules:
-    """The thresholds of product spec 8.7 (`reporting.services.lifecycle`) and the
-    kill switch. Notes (1b) and Telegram reporting (phase 2) add more."""
+    """The thresholds of product spec 8.7 (`reporting.services.lifecycle`), the
+    kill switch and the notes switch. Telegram reporting (phase 2) adds more."""
 
     enabled: bool
     riders_to_confirm: int = lifecycle.RIDERS_TO_CONFIRM
@@ -94,6 +98,19 @@ class AssetRules:
     quiet_close_shown_days: int = lifecycle.QUIET_CLOSE_SHOWN_DAYS
     review_after_close_hours: int = lifecycle.REVIEW_AFTER_CLOSE_HOURS
     team_mark_review_days: int = lifecycle.TEAM_MARK_REVIEW_DAYS
+    note_max_length: int = lifecycle.NOTE_MAX_LENGTH
+    flags_per_day: int = lifecycle.FLAGS_PER_DAY
+    flag_accounts_to_hide: int = lifecycle.FLAG_ACCOUNTS_TO_HIDE
+    note_hold_hours: int = lifecycle.NOTE_HOLD_HOURS
+    notes_enabled: bool = False
+
+
+@strawberry.type
+class NoteFlag:
+    """How many flags a note has for one reason. Never who flagged."""
+
+    reason: NoteFlagReason
+    count: int
 
 
 @strawberry.type
@@ -109,7 +126,8 @@ class IssuePhase:
 @strawberry.type
 class IssueEntry:
     """One entry of an issue's log. Never identifies the writer: `id` is opaque
-    (`r:` a report, `v:` a vote) and `isMine` is the only link to a person."""
+    (`r:` a report, `v:` a vote) and `isMine` is the only link to a person. Its note
+    is the claim's own, or one added later (`noteAt` says when)."""
 
     id: strawberry.ID
     kind: IssueEntryKind
@@ -117,6 +135,7 @@ class IssueEntry:
     by_moderator: bool
     problem: Optional[str]
     is_mine: bool
+    asset_pk: strawberry.Private[int]
 
     @strawberry.field(description="Moderators only; null for everyone else.")
     async def label_seen(self, info: Info) -> Optional[str]:
@@ -132,8 +151,66 @@ class IssueEntry:
         texts = await _loaders(info)["texts_loader"].load(str(self.id))
         return texts[index] or None
 
+    async def _facts(self, info: Info) -> NoteFacts:
+        return await _loaders(info)["note_loader"].load(str(self.id))
 
-def issue_entry(entry: Entry, viewer: int | None) -> IssueEntry | None:
+    async def _seen(self, info: Info) -> tuple[NoteState, str | None]:
+        facts = await self._facts(info)
+        viewer = viewer_id(info)
+        return notes.seen_by(
+            text=facts.text,
+            removed=facts.removed,
+            hidden=facts.hidden,
+            team_claim=facts.team_claim,
+            notes_on=facts.notes_on,
+            withheld=facts.withheld,
+            is_writer=viewer is not None and facts.writer_id == viewer,
+            moderator=await viewer_is_moderator(info),
+        )
+
+    @strawberry.field(
+        description="The public note. Null when the viewer may not read it; "
+        "moderators also get hidden text."
+    )
+    async def note(self, info: Info) -> Optional[str]:
+        return (await self._seen(info))[1]
+
+    @strawberry.field
+    async def note_state(self, info: Info) -> NoteState:
+        return (await self._seen(info))[0]
+
+    @strawberry.field(
+        description="When the note was written: with the claim, or later. Null "
+        "without a note."
+    )
+    async def note_at(self, info: Info) -> Optional[datetime]:
+        return (await self._facts(info)).at
+
+    @strawberry.field
+    async def flagged_by_me(self, info: Info) -> bool:
+        viewer = viewer_id(info)
+        return viewer is not None and viewer in (await self._facts(info)).flagged_by
+
+    @strawberry.field(description="Moderators only; null for everyone else.")
+    async def flags(self, info: Info) -> Optional[List[NoteFlag]]:
+        if not await viewer_is_moderator(info):
+            return None
+        return [
+            NoteFlag(reason=NoteFlagReason(reason), count=count)
+            for reason, count in (await self._facts(info)).flags
+        ]
+
+    @strawberry.field(
+        description="Whether addMyAssetNote would take a note for this entry now."
+    )
+    async def viewer_can_add_note(self, info: Info) -> bool:
+        if not self.is_mine:
+            return False
+        key = (viewer_id(info), self.asset_pk)
+        return await _loaders(info)["note_target_loader"].load(key) == str(self.id)
+
+
+def issue_entry(entry: Entry, viewer: int | None, asset_pk: int) -> IssueEntry | None:
     """The API's view of one live entry; None for a hold row (never returned)."""
     kind = ENTRY_KINDS.get(entry.kind)
     if kind is None:
@@ -145,6 +222,7 @@ def issue_entry(entry: Entry, viewer: int | None) -> IssueEntry | None:
         by_moderator=entry.from_moderator,
         problem=entry.problem or None,
         is_mine=viewer is not None and entry.user_id == viewer,
+        asset_pk=asset_pk,
     )
 
 
@@ -246,14 +324,24 @@ class AssetIssue:
             for phase in (await self._evaluation(info)).phases
         ]
 
-    @strawberry.field(description="Oldest first; `first` is 1 to 200.")
-    async def entries(self, info: Info, first: Optional[int] = 100) -> List[IssueEntry]:
+    @strawberry.field(
+        description="Oldest first: the `first` oldest, or with `last` the newest "
+        "ones (`first` is then ignored). Both are 1 to 200."
+    )
+    async def entries(
+        self, info: Info, first: Optional[int] = 100, last: Optional[int] = None
+    ) -> List[IssueEntry]:
         first = 100 if first is None else first
-        if not 1 <= first <= MAX_ENTRIES:
-            raise GraphQLError(f"first must be from 1 to {MAX_ENTRIES}.")
+        for name, size in (("first", first), ("last", last)):
+            if size is not None and not 1 <= size <= MAX_ENTRIES:
+                raise GraphQLError(f"{name} must be from 1 to {MAX_ENTRIES}.")
         viewer = viewer_id(info)
-        shown = (issue_entry(e, viewer) for e in (await self._log(info)).ordered)
-        return [entry for entry in shown if entry is not None][:first]
+        shown = [
+            entry
+            for e in (await self._log(info)).ordered
+            if (entry := issue_entry(e, viewer, self.asset_pk)) is not None
+        ]
+        return shown[:first] if last is None else shown[-last:]
 
     @strawberry.field(description="The viewer's latest live claim on this issue.")
     async def my_last_entry(self, info: Info) -> Optional[IssueEntry]:
@@ -265,7 +353,7 @@ class AssetIssue:
             for e in (await self._log(info)).ordered
             if e.user_id == viewer and e.kind in (EntryKind.BROKEN, EntryKind.WORKING)
         ]
-        return issue_entry(mine[-1], viewer) if mine else None
+        return issue_entry(mine[-1], viewer, self.asset_pk) if mine else None
 
     @strawberry.field(description="Null unless the viewer is a moderator.")
     async def needs_review(self, info: Info) -> Optional[bool]:
@@ -342,7 +430,9 @@ class UnitStatus:
         claims = await _loaders(info)["viewer_claims_loader"].load(
             (user_id, self._unit.pk)
         )
-        return issue_entry(claims.latest, user_id) if claims.latest else None
+        if claims.latest is None:
+            return None
+        return issue_entry(claims.latest, user_id, self._unit.pk)
 
     @strawberry.field(
         description="False while a repeat is ignored; true signed out and on "

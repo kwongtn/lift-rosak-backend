@@ -529,12 +529,10 @@ class WriteRulesTests(GraphQLFaultTestCase):
         self.assertFalse(Issue.objects.exists())
         self.assertEqual(Asset.objects.count(), 2)
 
-    def test_note_and_position_inputs_do_not_exist_yet(self):
+    def test_a_position_input_does_not_exist_yet(self):
         payload = {"assetId": str(self.lift.pk), "clientKey": str(uuid.uuid4())}
-        for extra in ({"note": "hi"}, {"position": 2}):
-            with self.subTest(extra):
-                result = run(REPORT, {"input": {**payload, **extra}}, self.a)
-                self.assertIsNotNone(result.errors)
+        result = run(REPORT, {"input": {**payload, "position": 2}}, self.a)
+        self.assertIsNotNone(result.errors)
         self.assertFalse(Issue.objects.exists())
 
 
@@ -848,6 +846,8 @@ class SchemaPrivacyTests(SimpleTestCase):
         "AssetClass",
         "AssetProblem",
         "AssetRules",
+        "NoteFlag",
+        "ModerationItem",
     }
 
     @staticmethod
@@ -889,7 +889,19 @@ class SchemaPrivacyTests(SimpleTestCase):
                 "isMine",
                 "labelSeen",
                 "locationHint",
+                "note",
+                "noteState",
+                "noteAt",
+                "flaggedByMe",
+                "flags",
+                "viewerCanAddNote",
             },
+        )
+        # counts per reason, never who flagged
+        self.assertEqual(set(types["NoteFlag"].fields), {"reason", "count"})
+        self.assertEqual(
+            set(types["ModerationItem"].fields),
+            {"reason", "asset", "issue", "entry", "since"},
         )
         self.assertEqual(
             set(types["Asset"].fields),
@@ -927,17 +939,17 @@ class SchemaPrivacyTests(SimpleTestCase):
         for name in ("Report", "Vote", "Resolution", "Issue", "Entry", "Evaluation"):
             self.assertNotIn(name, types)
 
-    def test_phase_1b_and_2_surface_is_left_out(self):
+    def test_phase_2_surface_is_left_out(self):
         types = schema._schema.type_map
-        for name in ("NoteState", "NoteFlagReason", "NoteFlag", "ModerationItem"):
-            self.assertNotIn(name, types)
-        errors = set(types["AssetReportError"].values)
         self.assertEqual(
-            errors,
+            set(types["AssetReportError"].values),
             {
                 "SIMILAR_UNIT",
                 "PROBLEM_REQUIRED",
+                "NOTE_REJECTED",
+                "NOTE_HELD",
                 "LIMIT_REACHED",
+                "ACCOUNT_TOO_NEW",
                 "UNDO_EXPIRED",
                 "UNDO_REFUSED",
                 "UNIT_GONE",
@@ -946,25 +958,7 @@ class SchemaPrivacyTests(SimpleTestCase):
                 "CHANGED",
             },
         )
-        mutations = set(schema._schema.mutation_type.fields)
-        for name in (
-            "removeMyAssetNote",
-            "flagAssetNote",
-            "moderateAssetIssue",
-            "moderateAssetEntry",
-            "moderateAssetUnit",
-        ):
-            self.assertNotIn(name, mutations)
-        self.assertNotIn("assetModerationQueue", schema._schema.query_type.fields)
-        for name, field in (
-            ("ReportAssetProblemInput", "note"),
-            ("ReportAssetProblemInput", "position"),
-            ("ReportAssetWorkingInput", "note"),
-        ):
-            self.assertNotIn(field, types[name].fields)
-        rules = set(types["AssetRules"].fields)
-        for field in ("noteMaxLength", "flagsPerDay", "notesEnabled"):
-            self.assertNotIn(field, rules)
+        self.assertNotIn("position", types["ReportAssetProblemInput"].fields)
 
 
 class BoardTests(GraphQLFaultTestCase):

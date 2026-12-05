@@ -1,0 +1,34 @@
+{% extends "admin/delete_selected_confirmation.html" %}
+{% load i18n l10n %}
+
+{% comment %}
+"Delete selected users" with one more choice: keep their equipment notes showing.
+The stock template has no block around its form, so the branch that shows the form is
+copied from Django 5.2: compare them after a Django upgrade.
+{% endcomment %}
+
+{% block content %}
+{% if perms_lacking or protected %}
+    {{ block.super }}
+{% else %}
+    <p>{% blocktranslate %}Are you sure you want to delete the selected {{ objects_name }}? All of the following objects and their related items will be deleted:{% endblocktranslate %}</p>
+    {% include "admin/includes/object_delete_summary.html" %}
+    <h2>{% translate "Objects" %}</h2>
+    {% for deletable_object in deletable_objects %}
+        <ul>{{ deletable_object|unordered_list }}</ul>
+    {% endfor %}
+    <form method="post">{% csrf_token %}
+    <div>
+    {% for obj in queryset %}
+    <input type="hidden" name="{{ action_checkbox_name }}" value="{{ obj.pk|unlocalize }}">
+    {% endfor %}
+    <input type="hidden" name="action" value="delete_selected">
+    <input type="hidden" name="post" value="yes">
+    <p>Equipment reports and votes stay, linked to no account. Equipment notes are hidden unless you tick the box below.</p>
+    <p><label><input type="checkbox" name="keep_equipment_notes" value="1"> Keep these accounts' equipment notes showing, linked to no account</label></p>
+    <input type="submit" value="{% translate 'Yes, I’m sure' %}">
+    <a href="#" class="button cancel-link">{% translate "No, take me back" %}</a>
+    </div>
+    </form>
+{% endif %}
+{% endblock %}
