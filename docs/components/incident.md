@@ -100,7 +100,7 @@ Root fields come from `IncidentScalars` (`incident/schema/schema.py`): `vehicleI
 
 - **`IncidentAbstractScalar`**: `id`, `date`, `severity`, `order`, `title`, `brief`, `is_last`. The `location` field is commented out, so the captured GIS point is never exposed. `VehicleIncident` and `StationIncident` add `vehicle` / `station`. Their `medias` field is also commented out.
 - **`CalendarIncidentScalar`**: datetime range, `severity`, `status`, `title`, `brief`, `details`, `impact_factor: float`, `version` (OCC), `long_term`, `inaccurate`, `user` (creator), `lines`, `vehicles`, `stations`, `categories`, `chronologies`, plus resolved fields:
-  - `medias` through `medias_from_calendar_incident_loader`.
+  - `medias` through `medias_from_calendar_incident_loader`, which leaves out hidden photos (`Media.hidden_at`, `common.schema.loaders.hidden_media`).
   - `vote_score`, `vote_breakdown`, `user_vote`, batched through the vote loaders (generic `common.Vote` via ContentType).
   - `links(first = 10, after)` returns a `SocialMediaLinkConnection`, newest occurrence first (`occurred_at DESC, id DESC`). Page one comes from the `incident_links` loader. Continuation pages query directly, because per-parent cursors cannot be batched. The cursor format matches the root resolver, so a nested cursor can continue on the root query.
   - `has_details` (`@sync_to_async` emptiness check).

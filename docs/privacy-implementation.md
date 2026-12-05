@@ -57,11 +57,22 @@ over `Media` use the same gate, `common.schema.scalars.uploader_field()` (a fail
 `PermissionExtension` around `CanSeeUploader`), so `events { medias }`, `medias`, `media(id)`
 and the incident photo edges agree; `uploader` is nullable on `MediaScalar` and `MediaType`.
 `spotting.schema.resolvers.viewer_can_see_uploader` reads `anonymous_uploader_from_media_loader`
-(media id to uploader id for media of an anonymous event: one query per request) and then
-`viewer_is_owner_or_admin`, so a request without a hidden photo makes no Firebase call.
+(media id to uploader id for media matching `common.schema.loaders.uploader_hidden_media()`:
+one query per request) and then `viewer_is_owner_or_admin`, so a request without a hidden
+photo makes no Firebase call. The same rule covers a photo **linked to nothing** (no spotting,
+incident, station, asset or report link): it may come from a deleted anonymous spotting, either
+an admin's undo of the hide below or a deletion made before hiding existed.
 Two side channels are closed with it: `UserScalar.mediaCount` leaves those photos out for other
 viewers, and `MediaOrder` has no `uploader` (sorting by it would group a hidden photo between
-the same user's visible ones). Tests: `AnonymousPhotoUploaderTests`.
+the same user's visible ones). Tests: `AnonymousPhotoUploaderTests`, and `UploaderPrivacyTests`
+in `common/test_spotting_photo_delete.py`.
+
+**Deleted spottings.** Deleting a spotting (web, Telegram `/delete`, admin, or a cascade from
+its vehicle or reporter) sets `Media.hidden_at` on its photos that nothing else links to and
+withdraws its queued uploads (`TO_DELETE`), in the delete's transaction
+(`common.signals.withdraw_spotting_photos`). No public path lists or counts a hidden photo
+(`medias`, `media(id)`, `mediasGroupByPeriod`, `mediaCount`, event and incident photo edges);
+the row is kept for a takedown. Photos orphaned before 2026-12-05 are not hidden automatically.
 
 **Empty views.** `withMostEntries` is `null` (it is nullable) when the viewer can see no events,
 so a profile whose spottings are all anonymous loads for a stranger; `spottingTrends(freeRange)`

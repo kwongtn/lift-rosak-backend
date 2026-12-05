@@ -44,7 +44,7 @@
 | `/help_spotting` | `help_spotting` | `spotting_parser().format_help()`, generated from the argparse spec. |
 | `/fav` | `favourite_vehicle` | Per-vehicle `spotting.Event` counts for this user on the channel's line. |
 | `/spot`, `/s` | `spot` | Main ingestion path (see below). |
-| `/delete` | `delete` | Reply-to deletion. Finds the Event through `TelegramSpottingEventLog` matching message id and chat id, then calls `Event.auser_deletion(user_id)`. Ownership and 3-day rules live in `spotting`. |
+| `/delete` | `delete` | Reply-to deletion. Finds the Event through `TelegramSpottingEventLog` matching message id and chat id, skipping log rows whose `spotting_event` is NULL (the spotting is already deleted: "No spotting entry found for this message."), then calls `Event.auser_deletion(user_id)`. Ownership and 3-day rules live in `spotting`; the spotting's photos are hidden and its uploads withdrawn by `common`'s `pre_delete` receiver. |
 | `/spotting_today [date] [--inis] [--use-actual-date \| --cutoff=HHMM]` | `spotting_today` | Renders `utils.get_daily_updates(...)` for the channel's line. "Today" is `utils.effective_spotting_date(now, cutoff)` in `settings.TIME_ZONE`: the default 03:00 cutoff makes 00:00 to 02:59 count as the previous day. `--use-actual-date` uses midnight; `--cutoff=HHMM` uses a custom time (the two flags are mutually exclusive). An explicit date is never shifted. |
 | `/link` | `submit_link` | Submits a social-media link to an incident on this line. Grammar in `parsers.link_parser()` (URL, incident id, title). |
 | `/deletelink` | `delete_link` | Deletes a link the caller submitted (reply to it). |

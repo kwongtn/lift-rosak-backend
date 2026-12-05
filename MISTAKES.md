@@ -59,6 +59,27 @@
 **Fix**: `@transaction.atomic` on `_create_line_status_report`. Test: `incident/test_line_status_atomic.py`. (uncommitted) A `StationLine` ID that happens to equal a `Station` ID still attaches the wrong station: that half is a web fix (rosak_firebase, `feat/asset-faults-phase0` branch).
 **Prevention**: A helper that makes more than one write owns its transaction instead of relying on callers. A `TestCase` never reaches COMMIT, so a deferred foreign key does not fail at the write (Django checks it only at teardown, after the assertions): force the failure in the test. Avoid `TransactionTestCase` in the Django test tree, because its flush deletes the rows the data migrations seed.
 
+### [2026-12-05] spotting / common: deleting a spotting left its photo public
+
+**Problem**: Deleting a spotting (web `deleteEvent`, Telegram `/delete`, admin, or a cascade from its vehicle or reporter) dropped its `EventMedia` rows but kept the `Media` rows, so the photo stayed in `medias`, `media(id)`, `mediasGroupByPeriod` and the profile `mediaCount`. For an anonymous spotting the uploader gate then let go: it looked for an anonymous `EventMedia` row, found none, and named the reporter. Queued `TemporaryMedia` rows survived and were published later as unattached photos (the convert task published a photo whose event was gone, `# shortcut:` in `_publish`).
+**Root Cause**: No delete path touched the photos or the queue; `EventMedia` simply cascaded. The uploader rule was keyed on the link that the deletion removes. Queryset and cascade deletes skip `Model.delete()`, so a model method would not have helped.
+**Fix**: `Media.hidden_at` (migration `common/0023`); `common.signals.withdraw_spotting_photos` (`pre_delete` on `Event`, in the delete's transaction, a fixed number of queries per spotting) sets the spotting's uploads `TO_DELETE` (`keep_for_takedown` when a Discord copy exists with no `Media`), locks the event, deletes the `EventMedia` rows and hides the photos nothing else links to. Every public path excludes `hidden_media()`; a photo linked to nothing names its uploader only to that user and admins (`uploader_hidden_media()`). The convert task checks the event before it downloads or posts, then locks it and creates `Media` and `EventMedia` only while holding it; a gone event sets `TO_DELETE`. The download and the Discord post have timeouts (the Imgur write still has none). `MediaAdmin` shows, filters and clears `hidden_at`. Tests: `common/test_spotting_photo_delete.py`. (uncommitted) Photos orphaned before the fix are not hidden automatically.
+**Prevention**: When a parent row is deleted, decide in the same change what happens to everything public it carried, on every delete path (a `pre_delete` receiver covers queryset deletes and cascades). Hide rather than delete a row that holds the only reference to an outside copy. A privacy rule that depends on a link must also hold when the link is gone.
+
+### [2026-12-05] telegram_provider: `/delete` crashed on the log row of a deleted spotting
+
+**Problem**: Replying `/delete` to a `/spot` whose spotting was already deleted raised `AttributeError` (`'NoneType' object has no attribute 'auser_deletion'`, then again on `event.id` inside the error reply).
+**Root Cause**: `TelegramSpottingEventLog.spotting_event` is `SET_NULL`, so the log row outlives the spotting; the lookup did not filter it out.
+**Fix**: The lookup filters `spotting_event__isnull=False`, so the rider gets "No spotting entry found for this message." Test: `test_telegram_delete_of_a_log_whose_spotting_is_gone_says_not_found`. (uncommitted)
+**Prevention**: A lookup through a `SET_NULL` foreign key filters the NULL rows in the query.
+
+### [2026-12-05] common: a spotting upload for a missing event answered 500
+
+**Problem**: `POST /upload/` with `upload_type=SPOTTING_EVENT` and no `related_id`, a non-numeric one, or the id of a missing (for example just deleted) spotting raised `KeyError`, `ValueError` or `DoesNotExist`: a 500.
+**Root Cause**: The spotting branch read `data["related_id"]` and called `Event.objects.aget` unguarded; the incident branch had been fixed the same day, this one had not.
+**Fix**: The branch parses the id with `parse_int_id`, answers 404 when no event matches and stores the event id as an integer. Test: `test_an_upload_for_no_live_spotting_is_404_and_stores_nothing`. (uncommitted)
+**Prevention**: Every `related_id` branch of `GenericUpload` resolves its target with `filter(...).afirst()` and answers 404, never `aget`.
+
 ### [2026-10-24] incident / common: an aware client datetime never equals a stored naive one, and the operator CLI read UTC days
 
 **Problem**: A sweep that anchors every timing to Kuala Lumpur time (`USE_TZ = False`, `TIME_ZONE = "Asia/Kuala_Lumpur"`) found four backend defects:
