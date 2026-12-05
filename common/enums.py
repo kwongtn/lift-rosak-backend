@@ -47,7 +47,11 @@ class TemporaryMediaStatus(models.TextChoices):
 
 class ClearanceType(models.TextChoices):
     TRUSTED_MEDIA_UPLOADER = "TRUSTED_MEDIA_UPLOADER"
+    # Moderates station equipment faults (issues, entries, units).
+    ASSET_MODERATOR = "ASSET_MODERATOR"
 
 
 class FeatureFlagType(models.TextChoices):
     IMAGE_UPLOAD = "IMAGE_UPLOAD"
+    # Riders' reports and votes on station equipment. A missing row means off.
+    ASSET_FAULTS = "ASSET_FAULTS"

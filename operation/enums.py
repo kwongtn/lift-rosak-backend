@@ -11,6 +11,24 @@ class AssetStatus(models.TextChoices):
     IN_OPERATION = "IN_OPERATION"
 
 
+class StationLevel(models.TextChoices):
+    """A floor a unit connects. Riders see CONCOURSE as "ticket level"."""
+
+    STREET = "STREET"
+    CONCOURSE = "CONCOURSE"
+    PLATFORM = "PLATFORM"
+    LINK_BRIDGE = "LINK_BRIDGE"
+    OTHER = "OTHER"
+
+
+class AssetSource(models.TextChoices):
+    """Who listed a unit: the MLPTF team, a rider, or an OpenStreetMap import."""
+
+    TEAM = "TEAM"
+    RIDER = "RIDER"
+    OSM = "OSM"
+
+
 class VehicleStatus(models.TextChoices):
     IN_SERVICE = "IN_SERVICE"
     NOT_SPOTTED = "NOT_SPOTTED"

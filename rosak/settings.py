@@ -86,6 +86,8 @@ INSTALLED_APPS = [
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.gis",
+    # ArrayField form widgets and messages (operation.Asset); before django_cleanup
+    "django.contrib.postgres",
     "django.contrib.messages",
     "django.contrib.sessions",
     "django.contrib.staticfiles",

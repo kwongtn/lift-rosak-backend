@@ -130,6 +130,9 @@ class User(TimeStampedModel):
         db_default=False,
         help_text="Whether user's historical spotting data is publicly visible",
     )
+    # Stops equipment reports and votes on the web and Telegram. Set and cleared
+    # by the admin's "retract all and block", which takes the locks.
+    is_blocked = models.BooleanField(default=False, db_default=False)
 
     @property
     def credit_balance(self) -> int:

@@ -118,6 +118,10 @@ class UserAdmin(admin.ModelAdmin):
         "__str__",
         "nickname",
         "firebase_id",
+        "is_blocked",
+    ]
+    list_filter = [
+        "is_blocked",
     ]
     search_fields = [
         "nickname",
@@ -127,6 +131,8 @@ class UserAdmin(admin.ModelAdmin):
         "credit_balance",
         "free_credit_balance",
         "non_free_credit_balance",
+        # Set and cleared by the "retract all and block" action, never typed.
+        "is_blocked",
     ]
     actions = ["unlink_telegram"]
 

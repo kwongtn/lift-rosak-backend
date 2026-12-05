@@ -1,14 +1,19 @@
 from colorfield.fields import ColorField
 from django.contrib.gis.db import models
+from django.contrib.postgres.fields import ArrayField
 from django.contrib.postgres.indexes import BTreeIndex
+from django.core.validators import RegexValidator
+from django.db.models import Value
 from django_choices_field import TextChoicesField
 from model_utils.models import TimeStampedModel
 from simple_history.models import HistoricalRecords
 
 from operation.enums import (
+    AssetSource,
     AssetStatus,
     AssetType,
     LineStatus,
+    StationLevel,
     VehicleStatus,
     WheelStatus,
 )
@@ -227,14 +232,85 @@ class Asset(TimeStampedModel):
         choices_enum=AssetStatus,
     )
 
+    # Details that tell units apart (product spec 6.3). Empty means not known.
+    # New NOT NULL columns carry db_default, so a pod still on the old code can
+    # insert units and history rows during a rollout.
+    line = models.ForeignKey(
+        to="operation.Line",
+        on_delete=models.PROTECT,
+        related_name="assets",
+        null=True,
+        blank=True,
+        default=None,
+    )
+    levels = ArrayField(
+        TextChoicesField(max_length=16, choices_enum=StationLevel),
+        default=list,
+        db_default=Value([], output_field=ArrayField(models.CharField())),
+        blank=True,
+        help_text="Every floor it connects",
+    )
+    floor_labels = ArrayField(
+        models.CharField(
+            max_length=3,
+            validators=[RegexValidator(r"^[A-Z0-9]{1,3}$", "For example G, 2 or LG.")],
+        ),
+        default=list,
+        db_default=Value([], output_field=ArrayField(models.CharField())),
+        blank=True,
+        help_text="As signed, in the order of the floors: G,2",
+    )
+    platforms = ArrayField(
+        models.CharField(
+            max_length=4,
+            validators=[RegexValidator(r"^[1-9][0-9]?[A-Z]?$", "For example 1 or 1A.")],
+        ),
+        default=list,
+        db_default=Value([], output_field=ArrayField(models.CharField())),
+        blank=True,
+        help_text="For example 1,1A",
+    )
+    entrance = models.CharField(
+        max_length=1,
+        blank=True,
+        default="",
+        db_default="",
+        validators=[RegexValidator(r"^[A-Z]$", "One letter, A to Z.")],
+    )
+    going_up = models.BooleanField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Escalators. Unknown: it changes, or nobody knows",
+    )
+    inside_gates = models.BooleanField(null=True, blank=True, default=None)
+    source = TextChoicesField(  # type: ignore[call-overload]  # stub lacks db_default
+        max_length=8,
+        choices_enum=AssetSource,
+        default=AssetSource.TEAM,
+        db_default=AssetSource.TEAM,
+    )
+    # Rider and imported units start unverified; a moderator verifies them.
+    is_verified = models.BooleanField(default=True, db_default=True)
+    verified_at = models.DateTimeField(null=True, blank=True, default=None)
+    # Set by the services only: an unverified rider unit with no live issue and no
+    # team mark.
+    is_hidden = models.BooleanField(default=False, db_default=False)
+    # The team mark: when `status` last changed (admin sets it) and the expected
+    # return date (cleared when status is IN_OPERATION again).
+    status_changed_at = models.DateTimeField(null=True, blank=True, default=None)
+    status_expected_back_on = models.DateField(null=True, blank=True, default=None)
+
     history = HistoricalRecords()
 
     class Meta:
         ordering = ["officialid"]
         constraints = [
+            # An operator tag is unique per station and class, not network-wide.
             models.UniqueConstraint(
-                fields=["officialid"],
-                name="%(app_label)s_%(class)s_unique_officialid",
+                fields=["station", "asset_type", "officialid"],
+                condition=models.Q(officialid__isnull=False) & ~models.Q(officialid=""),
+                name="%(app_label)s_%(class)s_unique_station_type_officialid",
             ),
         ]
         indexes = [
