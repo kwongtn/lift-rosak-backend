@@ -74,6 +74,9 @@ def _find_existing(canonical: str) -> SocialMediaLink | None:
     )
 
 
+# Atomic: the standalone report path has no outer transaction, so a bad station ID
+# would otherwise leave a stored report without its stations.
+@transaction.atomic
 def _create_line_status_report(
     user: User,
     *,
