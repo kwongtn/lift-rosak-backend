@@ -47,7 +47,7 @@ from django.utils import timezone
 
 from operation.asset_classes import REGISTRY
 from operation.enums import AssetSource, AssetStatus, AssetType, StationLevel
-from operation.models import Asset, AssetMedia, Station, StationLine
+from operation.models import Asset, AssetMedia, OsmElement, Station, StationLine
 from operation.unit_names import unit_name_for
 from reporting.enums import (
     OPEN_ISSUE_STATES,
@@ -259,6 +259,10 @@ def _lock(kind: int, key: int) -> None:
 
 def _lock_station_class(station_id: int, kind: str) -> None:
     _lock(LOCK_STATION_CLASS + sorted(REGISTRY).index(kind), station_id)
+
+
+# for a caller outside this module that adds a unit to a station
+lock_station_class = _lock_station_class
 
 
 def lock_unit(user_id: int | None, asset_id: int) -> None:
@@ -1348,6 +1352,7 @@ def merge_units(
             media__in=AssetMedia.objects.filter(asset=target).values("media"),
         ).delete()
         AssetMedia.objects.filter(asset=source).update(asset=target)
+        OsmElement.objects.filter(asset=source).update(asset=target)
         were_open = {i.pk for i in opens}
         _settle(
             target.pk, moved | were_open, were_open, combine=True, flag_on=flag_on,

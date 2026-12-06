@@ -29,6 +29,14 @@ class AssetSource(models.TextChoices):
     OSM = "OSM"
 
 
+class OsmType(models.TextChoices):
+    """The kinds of OpenStreetMap element; an id is unique within one kind."""
+
+    NODE = "node"
+    WAY = "way"
+    RELATION = "relation"
+
+
 class VehicleStatus(models.TextChoices):
     IN_SERVICE = "IN_SERVICE"
     NOT_SPOTTED = "NOT_SPOTTED"

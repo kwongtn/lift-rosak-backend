@@ -17,6 +17,27 @@
 **Fix**: A note sent without `issue_id` while an issue is open answers `CHANGED` and nothing is written. Tests: `reporting/test_fault_notes.py`.
 **Prevention**: Who reads a note is what the writer's screen said. Where the write would file it elsewhere, refuse and let the writer choose again.
 
+### [2026-12-06] operation: an OpenStreetMap station can carry another station's `ref`
+
+**Problem**: In the sample extract the way named "KA05 Segambut" is tagged `ref=KA06` (Kepong), 3.4 km away. Matched by `ref` alone, a lift beside it would go to Kepong with no mark (found by review, before release).
+**Root Cause**: `ref` was trusted whatever the name said.
+**Fix**: `ref` stays first. When the name, without a leading code, is exactly another station and fits no `ref` station, the element belongs to both, so what is near it is ambiguous, and the import report lists it. It does not stand in for either station's stored position.
+**Prevention**: Check outside identifiers against a second field before acting on them alone.
+
+### [2026-12-06] rosak: DRF throttles trust a client's `X-Forwarded-For`
+
+**Problem**: A throttle by address (`operation/equipment.csv`, 30 an hour) can be reset by sending a different `X-Forwarded-For` with each request. Not fixed.
+**Root Cause**: With `REST_FRAMEWORK["NUM_PROXIES"]` unset, `BaseThrottle.get_ident` uses the whole header, and nginx appends the real address after whatever the client sent.
+**Fix**: None yet. Set `NUM_PROXIES` to the number of proxies in front of the app once that is checked in production (too low a number puts every visitor in one budget).
+**Prevention**: Never count on a DRF throttle to protect anything costly or sensitive while `NUM_PROXIES` is unset.
+
+### [2026-12-06] tests: cachalot answers repeat queries inside a `TestCase`
+
+**Problem**: A query-count test saw 4 queries for the first request and 2 for the second, with more rows in the second.
+**Root Cause**: Cachalot keeps results for the whole of a transaction in memory, and `TestCase` runs each test in one, even where the cache backend is a dummy.
+**Fix**: Count inside `cachalot.api.cachalot_disabled()` (`operation/test_equipment_download.py`).
+**Prevention**: Any test that counts queries across two calls turns cachalot off.
+
 ### [2026-12-06] telegram_provider: a disabled or deleted account kept working through Telegram
 
 **Problem**: A linked Telegram ID went on acting for its account after the Firebase account was disabled or deleted: `/spot`, `/delete`, `/link`, `/deletelink`, `/fav`, `/approve`, photo replies, `/verify` and `/unlink` found the account by `telegram_id` or code and asked nothing else.

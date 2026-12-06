@@ -226,6 +226,11 @@ CORS_ALLOW_HEADERS = list(default_headers) + [
     "firebase-auth-key",
 ]
 
+# The public equipment download (`operation/equipment.csv`), per address.
+# shortcut: a caller that varies X-Forwarded-For gets a fresh budget; set NUM_PROXIES
+# here once the number of proxies in production is known.
+REST_FRAMEWORK = {"DEFAULT_THROTTLE_RATES": {"export_anon": "30/hour"}}
+
 INTERNAL_IPS = [
     "127.0.0.1",
     "localhost",

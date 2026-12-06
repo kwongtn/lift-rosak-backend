@@ -1,23 +1,32 @@
+from collections.abc import Callable
 from typing import Any
 
 from advanced_filters.admin import AdminAdvancedFiltersMixin
 from django import forms
 from django.contrib import messages
-from django.contrib.admin import SimpleListFilter, helpers
+from django.contrib.admin import (
+    RelatedOnlyFieldListFilter,
+    SimpleListFilter,
+    helpers,
+)
 from django.contrib.gis import admin
 from django.db.models import Field, QuerySet
 from django.http import HttpRequest
 from django.template.response import TemplateResponse
+from django.urls import reverse
 from django.utils import timezone
+from django.utils.html import format_html
 from ordered_model.admin import OrderedInlineModelAdminMixin
 
 from generic.views import GeometricForm
 from incident.admin import StationIncidentInlineAdmin, VehicleIncidentInlineAdmin
+from operation import osm_units
 from operation.enums import AssetSource, AssetStatus, StationLevel
 from operation.models import (
     Asset,
     AssetMedia,
     Line,
+    OsmElement,
     Station,
     StationLine,
     StationMedia,
@@ -335,6 +344,266 @@ class AssetAdmin(admin.ModelAdmin):
         return None
 
 
+class LinkedFilter(SimpleListFilter):
+    title = "linked to a unit"
+    parameter_name = "linked"
+
+    def lookups(self, request: HttpRequest, model_admin: Any) -> list[tuple[str, str]]:
+        return [("yes", "Yes"), ("no", "No")]
+
+    def queryset(self, request: HttpRequest, queryset: QuerySet[Any]) -> QuerySet[Any]:
+        if self.value() in ("yes", "no"):
+            return queryset.filter(asset__isnull=self.value() == "no")
+        return queryset
+
+
+class OsmElementAdmin(admin.ModelAdmin):
+    """The queue `import_osm_assets` fills: a moderator makes each element into a
+    unit, links it to one, or rejects it. © OpenStreetMap contributors (ODbL)."""
+
+    actions = ["create_units", "link_to_unit", "unlink_units", "reject_elements"]
+    list_display = [
+        "__str__",
+        "osm_link",
+        "station",
+        "kind",
+        "match_distance_m",
+        "needs_check",
+        "ambiguous",
+        "match_note",
+        "unit",
+        "rejected",
+    ]
+    list_select_related = ["station", "asset"]
+    list_filter = [
+        "needs_check",
+        "ambiguous",
+        "rejected",
+        LinkedFilter,
+        "kind",
+        ("station", RelatedOnlyFieldListFilter),
+    ]
+    # Not `geom`: the map widget is not needed to decide.
+    fields = [
+        "osm_link",
+        "kind",
+        "station",
+        "station_confirmed",
+        "match_distance_m",
+        "needs_check",
+        "ambiguous",
+        "match_note",
+        "unit",
+        "rejected",
+        "tags",
+        "osm_timestamp",
+        "modified",
+    ]
+
+    def get_readonly_fields(self, request: HttpRequest, obj: Any = None) -> list[str]:
+        """The import owns the rest. A linked element is settled: unlink it first."""
+        editable = {"station", "station_confirmed", "rejected"}
+        if obj is not None and obj.asset_id is not None:
+            editable = set()
+        return [name for name in self.fields if name not in editable]
+
+    def save_model(
+        self, request: HttpRequest, obj: OsmElement, form: forms.ModelForm, change: bool
+    ) -> None:
+        changed = set(form.changed_data)
+        if "station" in changed:
+            obj.station_confirmed, obj.match_distance_m = True, None
+        if changed & {"station", "station_confirmed"} and obj.station_confirmed:
+            obj.ambiguous, obj.needs_check, obj.match_note = False, False, ""
+        # Only these: a full save could undo a link made meanwhile.
+        obj.save(
+            update_fields=[
+                "station",
+                "station_confirmed",
+                "rejected",
+                "match_distance_m",
+                "needs_check",
+                "ambiguous",
+                "match_note",
+                "modified",
+            ]
+        )
+
+    @admin.display(description="OpenStreetMap")
+    def osm_link(self, obj: OsmElement) -> str:
+        return format_html(
+            '<a href="https://www.openstreetmap.org/{}/{}" target="_blank" '
+            'rel="noopener noreferrer">view</a>',
+            obj.osm_type,
+            obj.osm_id,
+        )
+
+    @admin.display(description="unit")
+    def unit(self, obj: OsmElement) -> str:
+        if obj.asset_id is None:
+            return "-"
+        url = reverse("admin:operation_asset_change", args=[obj.asset_id])
+        name = obj.asset.short_description or f"unit {obj.asset_id}"
+        return format_html('<a href="{}">{}</a>', url, name)
+
+    def has_moderate_unit_permission(self, request: HttpRequest) -> bool:
+        return request.user.has_perm("reporting.moderate_unit")
+
+    def has_view_permission(self, request: HttpRequest, obj: Any = None) -> bool:
+        return super().has_view_permission(
+            request, obj
+        ) or self.has_moderate_unit_permission(request)
+
+    def has_change_permission(self, request: HttpRequest, obj: Any = None) -> bool:
+        return self.has_moderate_unit_permission(request)
+
+    def has_add_permission(self, request: HttpRequest) -> bool:
+        return False  # rows come from the import only
+
+    def has_delete_permission(self, request: HttpRequest, obj: Any = None) -> bool:
+        return False  # a deleted row would come back with the next import: reject it
+
+    def _each(
+        self,
+        request: HttpRequest,
+        queryset: QuerySet[Any],
+        change: Callable[[int], object],
+        note: str,
+        left: str,
+    ) -> int:
+        """Runs `change` on each element; says which were left as they were, and
+        why. Answers how many were changed."""
+        done = 0
+        skipped: dict[str, list[str]] = {}
+        for element in queryset.order_by("pk"):
+            try:
+                change(element.pk)
+            except osm_units.Refused as exc:
+                skipped.setdefault(str(exc), []).append(str(element))
+                continue
+            done += 1
+            self.log_change(request, element, note)
+        for reason, names in skipped.items():
+            self.message_user(
+                request, f"{left}: {', '.join(names)}. {reason}", messages.WARNING
+            )
+        return done
+
+    def _say(self, request: HttpRequest, verb: str, count: int, noun: str) -> None:
+        if count:
+            plural = "" if count == 1 else "s"
+            self.message_user(request, f"{verb} {count} {noun}{plural}.")
+
+    def _confirm(
+        self,
+        request: HttpRequest,
+        template: str,
+        title: str,
+        action: str,
+        elements: list[OsmElement],
+        **extra: object,
+    ) -> TemplateResponse:
+        """The page that asks before an action on these elements."""
+        context = {
+            **self.admin_site.each_context(request),
+            "title": title,
+            "opts": self.model._meta,
+            "action": action,
+            "action_checkbox_name": helpers.ACTION_CHECKBOX_NAME,
+            "selected": [str(e.pk) for e in elements],
+            "elements": elements,
+            "media": self.media,
+            **extra,
+        }
+        return TemplateResponse(
+            request, f"admin/operation/osmelement/{template}", context
+        )
+
+    @admin.action(
+        description="Create unit (unverified)…", permissions=["moderate_unit"]
+    )
+    def create_units(
+        self, request: HttpRequest, queryset: QuerySet[Any]
+    ) -> TemplateResponse | None:
+        """Asks first: a new unit is public at once."""
+        if not request.POST.get("post"):
+            return self._confirm(
+                request,
+                "create_confirmation.html",
+                "Create units",
+                "create_units",
+                list(queryset.select_related("station").order_by("pk")),
+            )
+        done = self._each(
+            request, queryset, osm_units.create_unit, "Made a unit.", "Not created"
+        )
+        self._say(request, "Created", done, "unit")
+        return None
+
+    @admin.action(description="Unlink from its unit", permissions=["moderate_unit"])
+    def unlink_units(self, request: HttpRequest, queryset: QuerySet[Any]) -> None:
+        done = self._each(
+            request, queryset, osm_units.unlink_element, "Unlinked.", "Not unlinked"
+        )
+        self._say(request, "Unlinked", done, "element")
+
+    @admin.action(description="Reject", permissions=["moderate_unit"])
+    def reject_elements(self, request: HttpRequest, queryset: QuerySet[Any]) -> None:
+        done = self._each(
+            request, queryset, osm_units.reject_element, "Rejected.", "Not rejected"
+        )
+        self._say(request, "Rejected", done, "element")
+
+    @admin.action(description="Link to unit…", permissions=["moderate_unit"])
+    def link_to_unit(
+        self, request: HttpRequest, queryset: QuerySet[Any]
+    ) -> TemplateResponse | None:
+        """The selected elements to one unit of their station and class, chosen on
+        the confirmation page."""
+        elements = list(queryset.select_related("station").order_by("pk"))
+        places = {(e.station_id, e.kind) for e in elements}
+        if len(places) != 1:
+            self.message_user(
+                request, "Select elements of one station and class.", messages.ERROR
+            )
+            return None
+        station_id, kind = places.pop()
+        targets = Asset.objects.filter(station_id=station_id, asset_type=kind).order_by(
+            "pk"
+        )
+        chosen = request.POST.get("target")
+        if not (request.POST.get("post") and chosen):
+            return self._confirm(
+                request,
+                "link_confirmation.html",
+                "Link to a unit",
+                "link_to_unit",
+                elements,
+                station=elements[0].station,
+                targets=targets,
+            )
+        target = targets.filter(pk=chosen).first() if chosen.isdigit() else None
+        if target is None:
+            self.message_user(
+                request,
+                "That unit is no longer a choice: nothing linked.",
+                messages.ERROR,
+            )
+            return None
+        done = self._each(
+            request,
+            queryset,
+            lambda pk: osm_units.link_element(pk, target.pk),
+            f"Linked to unit {target.pk}.",
+            "Not linked",
+        )
+        if done:
+            name = target.short_description or f"unit {target.pk}"
+            noun = "element" if done == 1 else "elements"
+            self.message_user(request, f"Linked {done} {noun} to {name}.")
+        return None
+
+
 class StationStackedInline(admin.StackedInline):
     model = Station
     classes = ["collapse"]
@@ -518,6 +787,7 @@ admin.site.register(Line, LineAdmin)
 admin.site.register(Station, StationAdmin)
 admin.site.register(StationLine, StationLineAdmin)
 admin.site.register(Asset, AssetAdmin)
+admin.site.register(OsmElement, OsmElementAdmin)
 admin.site.register(Vehicle, VehicleAdmin)
 admin.site.register(VehicleType, VehicleTypeAdmin)
 admin.site.register(VehicleLine, VehicleLineAdmin)

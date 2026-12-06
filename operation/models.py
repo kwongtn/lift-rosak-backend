@@ -13,6 +13,7 @@ from operation.enums import (
     AssetStatus,
     AssetType,
     LineStatus,
+    OsmType,
     StationLevel,
     VehicleStatus,
     WheelStatus,
@@ -336,6 +337,62 @@ class AssetMedia(models.Model):
                 name="%(app_label)s_%(class)s_unique_asset_media",
             ),
         ]
+
+
+class OsmElement(TimeStampedModel):
+    """A lift or escalator from an OpenStreetMap extract, held for a moderator to
+    make into a unit, link or reject (`import_osm_assets`). The data is
+    © OpenStreetMap contributors (ODbL); nobody else's goes in this table."""
+
+    osm_type = TextChoicesField(max_length=8, choices_enum=OsmType)
+    osm_id = models.BigIntegerField()
+    kind = TextChoicesField(max_length=16, choices_enum=AssetType)
+    tags = models.JSONField(default=dict)
+    geom = models.GeometryField(srid=4326)
+    osm_timestamp = models.DateTimeField(null=True, blank=True, default=None)
+    station = models.ForeignKey(
+        to="operation.Station",
+        on_delete=models.PROTECT,
+        related_name="osm_elements",
+    )
+    match_distance_m = models.FloatField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Metres from the station's area, platforms or entrances",
+    )
+    needs_check = models.BooleanField("needs checking", default=False)
+    ambiguous = models.BooleanField(
+        default=False, help_text="Another station is within 150 m too"
+    )
+    match_note = models.CharField(max_length=255, blank=True, default="")
+    station_confirmed = models.BooleanField(
+        default=False,
+        help_text="A person checked the station: a new import keeps it.",
+    )
+    # A person's decisions: an import never changes them.
+    asset = models.ForeignKey(
+        to="operation.Asset",
+        on_delete=models.SET_NULL,
+        related_name="osm_elements",
+        null=True,
+        blank=True,
+        default=None,
+    )
+    rejected = models.BooleanField(default=False)
+
+    class Meta:
+        verbose_name = "OpenStreetMap element"
+        ordering = ["station_id", "kind", "osm_type", "osm_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["osm_type", "osm_id"],
+                name="%(app_label)s_%(class)s_unique_osm_id",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.osm_type} {self.osm_id}"
 
 
 class Vehicle(models.Model):

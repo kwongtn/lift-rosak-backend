@@ -1,18 +1,56 @@
 import pendulum
 import polars as pl
 from django.db.models import OuterRef, Q, QuerySet, Subquery
-from django.http import HttpRequest, HttpResponse
+from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404
 from rest_framework import status
+from rest_framework.negotiation import DefaultContentNegotiation
+from rest_framework.permissions import AllowAny
+from rest_framework.renderers import BaseRenderer, JSONRenderer
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from chartography import models as chartography_models
 from common.utils import get_trends
 from generic.schema.enums import DateGroupings
+from operation import equipment_download
 from operation import models as operation_models
 from spotting import models as spotting_models
+
+
+class _OneFormat(DefaultContentNegotiation):
+    """A download link may send any Accept header: there is one file to send."""
+
+    def select_renderer(
+        self,
+        request: Request,
+        renderers: list[BaseRenderer],
+        format_suffix: str | None = None,
+    ) -> tuple[BaseRenderer, str]:
+        return renderers[0], renderers[0].media_type
+
+
+class EquipmentDownload(APIView):
+    """The equipment list as open data (ODbL 1.0). Public and read-only; not found
+    while `ASSET_FAULTS` is off."""
+
+    # Not OPTIONS: it answers with this docstring even while the feature is off.
+    http_method_names = ["get", "head"]
+    authentication_classes: list = []
+    permission_classes = [AllowAny]
+    renderer_classes = [JSONRenderer]  # for errors; the file is not rendered
+    content_negotiation_class = _OneFormat
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "export_anon"
+
+    def get(self, request: Request) -> HttpResponse:
+        from reporting.services.faults import assets_enabled  # operation -> reporting
+
+        if not assets_enabled():
+            raise Http404
+        return equipment_download.response()
 
 
 class LineVehiclesSpottingTrend(APIView):
