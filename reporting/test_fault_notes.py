@@ -169,7 +169,9 @@ class NoteWithAClaimTests(NoteTestCase):
         marked = make_unit(self.station, short_description="Lift B")
         self.mark(marked)
         opened = self.broken(self.a, note=NOTE)
-        works = self.works(self.b, 1, note="Used it just now.")
+        works = self.works(
+            self.b, 1, issue_id=opened.issue_id, note="Used it just now."
+        )
         claim = self.works(self.c, 1, asset=marked, note="Staff are using it.")
         added = faults.report_problem(
             Writer.user(self.e.pk),
@@ -193,6 +195,19 @@ class NoteWithAClaimTests(NoteTestCase):
                 "Near the ticket machines.",
             ],
         )
+
+    def test_a_works_note_without_the_issue_never_lands_on_an_open_one(self):
+        # The rider's screen showed a team mark with nothing open, where only
+        # moderators read the note; someone reported the unit broken since.
+        self.mark(self.lift)
+        issue_id = self.broken(self.a).issue_id
+        result = self.works(self.b, 1, note="Staff are using it.")
+        self.assertEqual((result.error, result.issue_id), (ERR.CHANGED, issue_id))
+        self.assertEqual(Report.all_objects.count(), 1)
+        self.assertFalse(Vote.all_objects.exists())
+        # A screen that shows the issue names it, and its note box says public.
+        sent = self.works(self.b, 1, issue_id=issue_id, note="Staff are using it.")
+        self.assertIsNone(sent.error)
 
     def test_a_refused_note_writes_nothing(self):
         for note in ("see example.com", "call 012-345 6789", "x" * 281):
@@ -619,7 +634,7 @@ class FlagTests(NoteTestCase):
     def test_a_works_note_on_an_open_step_free_issue_cannot_be_flagged(self):
         self.broken(self.a)
         self.broken(self.b)
-        works = self.works(self.c, 1, note="Fine now.")
+        works = self.works(self.c, 1, issue_id=self.issue().pk, note="Fine now.")
         self.assertEqual(self.flag(self.e, works.entry_id, 2).error, ERR.CHANGED)
         self.works(self.e, 3)  # two riders: closed
         self.assertIsNone(self.flag(self.e, works.entry_id, 4).error)
@@ -627,7 +642,13 @@ class FlagTests(NoteTestCase):
     def test_an_escalator_works_note_can_be_flagged_while_open(self):
         self.broken(self.a, asset=self.escalator, problem="STOPPED")
         self.broken(self.b, asset=self.escalator)
-        works = self.works(self.c, 1, asset=self.escalator, note="Running now.")
+        works = self.works(
+            self.c,
+            1,
+            asset=self.escalator,
+            issue_id=self.issue(self.escalator).pk,
+            note="Running now.",
+        )
         self.assertIsNone(self.flag(self.e, works.entry_id, 2).error)
 
     def test_not_on_a_team_claim_note_a_retracted_claim_or_a_dismissed_issue(self):

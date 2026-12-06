@@ -10,6 +10,13 @@
 
 ## Traps
 
+### [2026-12-06] reporting: a note typed for the moderators could become public
+
+**Problem**: On a team-marked unit with nothing open, the note box says only moderators see the note. If the unit was reported broken after the page loaded, the rider's "It works now" went onto that new issue with the note, public at once on an escalator and after the close on a lift.
+**Root Cause**: `report_working` takes a claim sent without `issue_id` onto whatever issue is open, and kept its note.
+**Fix**: A note sent without `issue_id` while an issue is open answers `CHANGED` and nothing is written. Tests: `reporting/test_fault_notes.py`.
+**Prevention**: Who reads a note is what the writer's screen said. Where the write would file it elsewhere, refuse and let the writer choose again.
+
 ### [2026-12-06] telegram_provider: a disabled or deleted account kept working through Telegram
 
 **Problem**: A linked Telegram ID went on acting for its account after the Firebase account was disabled or deleted: `/spot`, `/delete`, `/link`, `/deletelink`, `/fav`, `/approve`, photo replies, `/verify` and `/unlink` found the account by `telegram_id` or code and asked nothing else.

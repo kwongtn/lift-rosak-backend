@@ -1014,7 +1014,8 @@ def report_working(
     it (product spec 8.1); a moderator's closes it at once, if `seen_last_broken_at`
     still matches (else `CHANGED`). With nothing open, a team-marked unit takes it as
     a team claim for the moderators; any other unit answers `CHANGED`. A `note` is
-    refused as on a "broken"; a team claim's is read by moderators only."""
+    refused as on a "broken"; a team claim's is read by moderators only, so one sent
+    without `issue_id` while an issue is open answers `CHANGED`."""
     note = notes.tidy(note)
     with transaction.atomic():
         who = _start(writer)
@@ -1036,6 +1037,10 @@ def report_working(
             if asset.status != AssetStatus.UNDER_MAINTENANCE:
                 return _changed(asset_id=asset.pk)
             return _team_claim(who, asset, client_key, note, now)
+        # A screen with nothing open says only moderators read the note; on an
+        # issue opened since, it would be public.
+        if note and issue_id is None:
+            return _changed(asset_id=asset.pk, issue_id=issue.pk)
         if _limit_reached(who, False, now):
             return FaultResult(error=ERR.LIMIT_REACHED, asset_id=asset.pk)
         if who.moderator and seen_last_broken_at is None:

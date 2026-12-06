@@ -89,10 +89,11 @@ class HoldTests(FixTestCase):
         self.moderate_entry(self.mod, entryId=entry, hideNote=True, when=at(0, 1))
         other = self.lift_named("other")
         self.assert_held(self.report(self.a, other, note=NOTE, when=at(0, 2)))
-        self.report(self.b, other, when=at(0, 3))
+        issue = self.report(self.b, other, when=at(0, 3))["issue"]["id"]
         self.assert_held(self.works(self.a, other, note=NOTE, when=at(0, 4)))
         # someone else is not held
-        self.assertIsNone(self.works(self.c, other, note=NOTE, when=at(0, 5))["error"])
+        sent = self.works(self.c, other, issueId=issue, note=NOTE, when=at(0, 5))
+        self.assertIsNone(sent["error"])
 
     def test_a_removed_note_still_holds(self):
         entry = self.report(self.a, note=NOTE)["entryId"]

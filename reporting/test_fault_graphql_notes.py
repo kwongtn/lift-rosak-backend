@@ -241,8 +241,10 @@ class NoteReadTests(GraphQLNoteTestCase):
 
     def test_a_step_free_works_note_waits_while_the_issue_is_open(self):
         self.report(self.a)
-        self.report(self.b)
-        works = self.works(self.c, when=at(1), note="Fine now.")["entryId"]
+        issue = self.report(self.b)["issue"]["id"]
+        works = self.works(self.c, when=at(1), issueId=issue, note="Fine now.")[
+            "entryId"
+        ]
         for viewer, expected in (
             (None, ("HIDDEN", None)),
             (self.e, ("HIDDEN", None)),
@@ -260,8 +262,10 @@ class NoteReadTests(GraphQLNoteTestCase):
 
     def test_an_escalator_works_note_shows_at_once(self):
         self.report(self.a, self.escalator, problem="STOPPED")
-        self.report(self.b, self.escalator)
-        works = self.works(self.c, self.escalator, note="Running.")["entryId"]
+        issue = self.report(self.b, self.escalator)["issue"]["id"]
+        works = self.works(self.c, self.escalator, issueId=issue, note="Running.")[
+            "entryId"
+        ]
         self.assertEqual(self.note(self.escalator, works), ("SHOWN", "Running."))
 
     def test_hidden_removed_and_switched_off(self):
