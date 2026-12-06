@@ -133,7 +133,8 @@ def response() -> HttpResponse:
     # A day in the reader's own browser. `private`: no shared cache (the per-site
     # cache included) keeps a copy past a switch-off or a unit being hidden.
     result["Cache-Control"] = f"private, max-age={MAX_AGE_SECONDS}"
-    result["X-Export-Source"] = source
+    # Header values stay ASCII; the file itself keeps the sign.
+    result["X-Export-Source"] = source.replace("©", "(c)")
     result["X-Export-License"] = LICENSE
     result["X-Export-Generated-At"] = generated.isoformat()
     result["X-Export-Row-Count"] = str(len(units))
