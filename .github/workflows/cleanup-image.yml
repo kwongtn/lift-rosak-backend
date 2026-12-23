@@ -10,11 +10,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Delete old images
-        uses: snok/container-retention-policy@v2
+        uses: snok/container-retention-policy@v3.1.0
         with:
-          image-names: lift-rosak-backend
-          filter-tags: ".*-(dev|fix)-.*"
-          cut-off: One month ago UTC
-          keep-at-least: 5
-          account-type: personal
+          account: user
           token: ${{ secrets.GITHUB_TOKEN }}
+          image-names: lift-rosak-backend
+          image-tags: "*-dev-* *-fix-*"
+          tag-selection: tagged
+          cut-off: 4w
+          keep-n-most-recent: 5
