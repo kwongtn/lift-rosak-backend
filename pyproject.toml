@@ -6,57 +6,65 @@ authors = [
     { name = "Kwong Tung Nan", email = "tungnan5636@gmail.com" }
 ]
 dependencies = [
-    "anyio>=4.3.0",
-    "boto3>=1.43.62",
-    "celery[pymemcache,redis]>=5.6.3",
+    "anyio>=4.16.0",
+    "boto3>=1.45.7",
+    "celery[pymemcache,redis]>=5.7.0",
     "discord-webhook>=1.4.1",
-    "django-admin-rangefilter>=0.14.0",
+    "django-admin-rangefilter>=0.15.0",
     "django-advanced-filters>=2.0.0",
-    "django-asgi-lifespan>=0.5.2",
-    "django-cachalot>=2.9.0",
+    "django-asgi-lifespan>=0.5.4",
+    "django-cachalot>=2.9.1",
     "django-celery-beat>=2.9.0",
     "django-celery-results>=2.6.0",
-    "django-choices-field>=4.0.0",
+    "django-choices-field>=5.0.0",
     "django-cleanup>=9.0.0",
     "django-colorfield>=0.14.0",
     "django-cors-headers>=4.9.0",
-    "django-debug-toolbar>=6.3.0,<7.0.0",
+    "django-debug-toolbar>=9.0.0,<10.0.0",
     "django-extensions>=4.1",
+    # 4.x drops the migrations check; 4.9+ needs Python 3.14 and 4.11+ Django 6.
     "django-health-check>=3.24.0,<4.0.0",
-    "django-hijack>=3.7.8",
+    "django-hijack>=3.7.9",
     "django-mdeditor>=0.1.20",
     "django-model-utils>=5.0.0",
     "django-ordered-model>=3.7.4",
     "django-safedelete==1.5.0",
-    "django-simple-history>=3.12.0,<3.13.0",
+    "django-simple-history>=3.13.0,<3.14.0",
     "django-storages>=1.14.6",
-    "django-tree-queries>=0.26.1",
+    # 0.33 compiles only with a connection; django-cachalot passes none.
+    "django-tree-queries>=0.32.0,<0.33.0",
     "django==5.2.*",
-    "djangorestframework>=3.17.1",
+    "djangorestframework>=3.18.3",
     "dotmap>=1.3.30",
-    "firebase-admin>=7.5.0",
-    "granian[reload,uvloop]>=2.7.9",
-    "httpcore>=1.0.4",
+    "firebase-admin>=7.8.0",
+    "granian[reload,uvloop]>=2.8.10",
+    # 3.3 breaks the optimizer of the strawberry-graphql-django range below.
+    "graphql-core>=3.2.11,<3.3",
+    "httpcore>=1.0.9",
     "imgurpython @ git+https://github.com/kwongtn/imgurpython.git@master",
-    "pendulum>=3.2.0",
-    "pillow-heif>=1.5.0",
-    "pillow>=12.3.0",
-    "polars>=1.43.0",
+    "pendulum>=3.3.0",
+    "pillow-heif>=1.9.0",
+    "pillow>=13.0.0",
+    "polars>=2.2.0",
     "promise>=2.3",
-    "psutil>=5.9.8",
-    "psycopg2-binary>=2.9.12",
-    "pygments>=2.18.0",
+    "psutil>=7.2.2",
+    "psycopg2-binary>=2.9.13",
+    "pygments>=2.21.1",
     "pymemcache>=4.0.0",
     "python-telegram-bot>=22.8",
-    "redis[hiredis]>=5.0.5,<6.5",
-    "requests>=2.32.3",
-    "sentry-sdk>=2.66.1",
-    "setuptools>=70.0.0",
+    "redis[hiredis]>=8.2.1,<9",
+    "requests>=2.34.2",
+    # 3.x removes EventScrubber and before_send_transaction, which rosak/sentry.py
+    # relies on to keep tokens out of Sentry.
+    "sentry-sdk>=2.70.0,<3.0.0",
+    "setuptools>=84.2.1",
     # common/schema/orderings.py (MediaOrder.order) uses its ordering internals:
     # run common.tests.MediasFeedPagingTests before moving this range.
-    "strawberry-graphql-django>=0.82.1,<0.83.0",
-    "strawberry-graphql>=0.310.1",
-    "watchfiles>=1.0,<2",
+    # 0.86 changes the public schema (date lookups, DjangoGeometryType). Up to
+    # 0.85 the optimizer needs graphql-core 3.2, which strawberry 0.328 dropped.
+    "strawberry-graphql-django>=0.85.0,<0.86.0",
+    "strawberry-graphql>=0.327.0,<0.328.0",
+    "watchfiles>=1.3.0,<2",
     # psycopg = {extras = ["binary", "pool"], version = "3.*"}
 ]
 readme = "README.md"
@@ -71,8 +79,8 @@ build-backend = "hatchling.build"
 managed = true
 virtual = true
 dev-dependencies = [
-    "ipykernel>=6.29.4",
-    "ruff>=0.11.2",
+    "ipykernel>=7.4.0",
+    "ruff>=0.17.8",
 ]
 
 [tool.hatch.metadata]

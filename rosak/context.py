@@ -7,7 +7,6 @@ from django.conf import settings
 from django.db import DatabaseError, OperationalError
 from django.http import HttpRequest, HttpResponse
 from dotmap import DotMap
-from graphql.error.graphql_error import format_error as format_graphql_error
 from strawberry.django.views import AsyncGraphQLView
 from strawberry.http import GraphQLHTTPResponse
 from strawberry.types import ExecutionResult
@@ -76,7 +75,7 @@ class CustomGraphQLView(AsyncGraphQLView):
         data: GraphQLHTTPResponse = {"data": result.data}
 
         if result.errors:
-            data["errors"] = [format_graphql_error(err) for err in result.errors]
+            data["errors"] = [err.formatted for err in result.errors]
 
         to_create_list = []
         free_credit_balance_modifier = 0

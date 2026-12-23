@@ -9,7 +9,7 @@ architecture: [docs/APPS.md](docs/APPS.md).
 | --------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | Language        | Python 3.13 (`python:3.13-slim-bookworm`, `.python-version`)                                                            |
 | Framework       | Django 5.2 (`django==5.2.*`, locked 5.2.17) with GeoDjango; Django REST Framework for `/upload/` and chart feeds       |
-| GraphQL         | Strawberry GraphQL 0.323.2 + strawberry-graphql-django 0.82.1 (`<0.83`); single async endpoint `POST /graphql/`         |
+| GraphQL         | Strawberry GraphQL 0.327 (`<0.328`) + strawberry-graphql-django 0.85 (`<0.86`), graphql-core 3.2; single async endpoint `POST /graphql/`         |
 | App server      | Granian 2.8.3 (ASGI, uvloop) on `:8001` behind nginx (`:8000`)                                                          |
 | Primary DB      | PostGIS 17-3.5 (`postgis/postgis:17-3.5-alpine`); psycopg2-binary                                                       |
 | Telemetry DB    | TimescaleDB (pg16) for `jejak`; optional, enabled only when the `TIMESCALE_*` env vars are set (`JEJAK_ENABLED`)         |
