@@ -4,8 +4,8 @@ cd /code
 
 python manage.py collectstatic --no-input
 python manage.py createcachetable
-python manage.py migrate
-python manage.py migrate --database=timescale
+# Chained: run after a failed first migrate, the second could mark migrations as applied unrun.
+python manage.py migrate && python manage.py migrate --database=timescale
 
 if [ -z "$GIT_COMMIT_HASH" ]; then
     if [ -d .git ] && command -v git >/dev/null 2>&1; then
