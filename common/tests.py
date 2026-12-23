@@ -882,6 +882,11 @@ class MediasGroupByPeriodTests(TestCase):
         )
 
 
+# The viewer's admin claim is a Firebase lookup; CI has no real credential for it.
+@patch(
+    "rosak.permissions.auth.get_user",
+    new=lambda uid: SimpleNamespace(custom_claims=None),
+)
 class UserPrivacyTests(TestCase):
     """Tests for User.spotting_data_public privacy logic"""
 
