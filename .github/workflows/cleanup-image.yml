@@ -19,3 +19,6 @@ jobs:
           tag-selection: tagged
           cut-off: 4w
           keep-n-most-recent: 5
+          # This job failed every month before the move to v3, so v3 has never deleted
+          # anything here. Read one run's log, then remove this line.
+          dry-run: true
