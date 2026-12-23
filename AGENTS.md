@@ -20,6 +20,8 @@ nginx together. Run `manage.py` inside the `app` service, never on the host.
 docker compose up --build          # add -d to detach
 docker compose logs -f app         # tail the API
 docker compose down                # stop
+# accept sign-ins from the local Firebase emulators (`npm run emulators` in rosak_firebase)
+docker compose -f docker-compose.yml -f docker-compose.emulators.yml up
 
 # Django management (prefix everything)
 docker compose exec app python manage.py <cmd>

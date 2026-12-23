@@ -1,0 +1,13 @@
+# Local development only: verify sign-in tokens from the Firebase emulators started by
+# `npm run emulators` in rosak_firebase, instead of the real project.
+#   docker compose -f docker-compose.yml -f docker-compose.emulators.yml up
+x-emulators: &emulators
+  FIREBASE_AUTH_EMULATOR_HOST: host.docker.internal:9099
+  # The mounted service account names the real project, whose tokens have another audience.
+  FIREBASE_CONFIG: '{"projectId":"demo-rosak"}'
+
+services:
+  app:
+    environment: *emulators
+  celeryworker:
+    environment: *emulators
