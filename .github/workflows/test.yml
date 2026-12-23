@@ -46,9 +46,21 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # docker-compose.yml mounts this key file. If it is missing, Docker creates a
+      # directory in its place and SpottingConfig.ready() refuses to start.
+      - name: Create a dummy Firebase credential
+        run: |
+          mkdir -p "$HOME/.firebase"
+          echo '{"type": "service_account", "project_id": "ci-dummy"}' \
+            > "$HOME/.firebase/rosak-7223b-firebase-adminsdk-8hcki-f2e0ee7994.json"
+
+      # "app" brings up db, timescaledb and valkey through depends_on. The tests
+      # need no nginx or Celery.
       - name: Start Docker Compose services
         run: |
-          docker compose up -d
+          docker compose up -d app
+          timeout 180 bash -c 'until docker compose exec -T db pg_isready -h 127.0.0.1 &&
+            docker compose exec -T timescaledb pg_isready -h 127.0.0.1; do sleep 2; done'
 
       - name: Step 1 - Ruff Check
         run: |
@@ -69,7 +81,7 @@ jobs:
 
       - name: Step 5 - Django Test Suite
         run: |
-          docker compose exec -T app python manage.py test --parallel --keepdb
+          docker compose exec -T app python manage.py test --keepdb
 
       - name: Upload test results
         if: always()
