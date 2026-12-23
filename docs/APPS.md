@@ -187,7 +187,7 @@ generic, mlptf, jejak → (none)
 
 | Concern | Packages | Notes |
 | --- | --- | --- |
-| GraphQL | `strawberry_django` 0.82.1 (strawberry-graphql 0.323.2) | Optional inputs are `strawberry.Maybe[T \| None] = strawberry.UNSET` (`jejak` filters default to `None`); `DjangoOptimizerExtension` always on; `NoSchemaIntrospectionCustomRule` added when `DEBUG=False`. Tri-state semantics and conventions: [STRAWBERRY_MIGRATION.md](STRAWBERRY_MIGRATION.md) |
+| GraphQL | `strawberry_django` 0.85.0 (strawberry-graphql 0.327.7; held, see `pyproject.toml`) | Optional inputs are `strawberry.Maybe[T \| None] = strawberry.UNSET` (`jejak` filters default to `None`); `DjangoOptimizerExtension` always on; `NoSchemaIntrospectionCustomRule` added when `DEBUG=False`. Tri-state semantics and conventions: [STRAWBERRY_MIGRATION.md](STRAWBERRY_MIGRATION.md) |
 | Caching | `cachalot`, `django.middleware.cache.*` | Redis-backed with `ENVIRONMENT` key prefix; **`DummyCache` when `DEBUG=True`** |
 | Async tasks | `django_celery_beat`, `django_celery_results` | Results in `django-db`; a separate `celery` DB cache alias |
 | Audit / history | `simple_history` | On `operation.Vehicle`, `operation.Asset`, `incident.CalendarIncident`, `incident.CalendarIncidentChronology`. Only the incident trail is exposed (`calendarIncidentHistory`); operation's is a queryable trail nothing exposes |
