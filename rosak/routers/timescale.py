@@ -38,4 +38,7 @@ class TimescaleRouter:
         """
         if app_label in self.route_app_labels:
             return db == "timescale"
+        # Data migrations query "default", so applying them here breaks the run.
+        if db in {"timescale", "timescale_read"}:
+            return False
         return None

@@ -40,11 +40,11 @@ class TimescaleRouterTests(SimpleTestCase):
         self.assertIsNone(self.router.allow_migrate("default", "spotting"))
         self.assertIsNone(self.router.allow_migrate("default", "auth"))
 
-    def test_allow_migrate_non_jejak_defers_on_timescale_db(self):
-        """Non-jejak apps on timescale DB should return None (defer to next router)."""
-        self.assertIsNone(self.router.allow_migrate("timescale", "common"))
-        self.assertIsNone(self.router.allow_migrate("timescale", "operation"))
-        self.assertIsNone(self.router.allow_migrate("timescale", "generic"))
+    def test_allow_migrate_non_jejak_blocked_on_timescale_dbs(self):
+        """Other apps' migrations (their RunPython included) must not run there."""
+        for db in ("timescale", "timescale_read"):
+            for app in ("common", "operation", "incident", "generic"):
+                self.assertIs(self.router.allow_migrate(db, app), False)
 
     def test_db_for_read_routes_jejak_to_timescale_read(self):
         """jejak models should read from timescale_read."""
