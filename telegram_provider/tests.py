@@ -22,6 +22,7 @@ from common.enums import TemporaryMediaStatus, TemporaryMediaType
 from common.models import User
 from common.tests import HEIC_STUB, jpeg_with_gps
 from incident.enums import SocialMediaLinkStatus
+from incident.models import SocialMediaLink
 from incident.services import IncidentServiceError, SocialMediaLinkWrite
 from operation.enums import VehicleStatus
 from operation.models import Line, Vehicle, VehicleLine, VehicleType
@@ -42,6 +43,7 @@ from telegram_provider.handlers import (
 from telegram_provider.models import TelegramLogs
 from telegram_provider.parsers import link_parser, spotting_today_parser
 from telegram_provider.tasks import cleanup_telegram_logs
+from telegram_provider.test_media_reply import CHAT, RIDER, LineChatTestCase, _inbound
 from telegram_provider.utils import (
     DEFAULT_SPOTTING_CUTOFF,
     PerChatRateLimiter,
@@ -1220,9 +1222,9 @@ class LinkHandlerTests(TestCase):
         with self._mock_handlers() as mocks:
             self._stub_user(mocks, self.user)
             self._stub_line(mocks, exists=True)
-            mocks["vehicle"].objects.filter.return_value.afirst = AsyncMock(
-                return_value=self.vehicle
-            )
+            self.vehicle.identification_no = "KJL01"
+            vehicles = mocks["vehicle"].objects.filter.return_value
+            vehicles.exclude.return_value = _AsyncIterable([self.vehicle])
             self._stub_telegram_log(mocks)
             self._stub_link_log_acreate(mocks)
             mocks["submit"].return_value = self.link
@@ -2287,3 +2289,36 @@ class SpotHandlerTests(TestCase):
         mocks["retry"].assert_awaited_once_with(
             update.message, "set_reaction", ReactionEmoji.THUMBS_DOWN
         )
+
+
+@patch("telegram_provider.handlers.account_enabled", AsyncMock(return_value=True))
+@patch("rosak.permissions.has_admin_claim", AsyncMock(return_value=False))
+class LinkVehicleNumberTests(LineChatTestCase):
+    """`/link -v` matches a vehicle number as `/spot` does, on real rows."""
+
+    def _update(self, vehicle_number: str) -> MagicMock:
+        update = MagicMock(name="update")
+        update.message.text = f"/link https://example.com -v {vehicle_number}"
+        update.message.message_id = 60
+        update.message.from_user.id = RIDER
+        update.message.reply_html = AsyncMock()
+        update.effective_chat.id = CHAT
+        _inbound(60, CHAT)
+        return update
+
+    def test_the_start_of_a_vehicle_number_does_not_match(self):
+        Vehicle.objects.update(identification_no="41")
+        update = self._update("4")
+
+        with self.assertRaises(Exception):
+            async_to_sync(submit_link)(update, MagicMock())
+
+        update.message.reply_html.assert_awaited_once_with(
+            text="No vehicle found with the number <code>4</code>"
+        )
+        self.assertFalse(SocialMediaLink.objects.exists())
+
+    def test_a_spaced_vehicle_number_matches_without_its_space(self):
+        async_to_sync(submit_link)(self._update("set950"), MagicMock())
+
+        self.assertEqual(SocialMediaLink.objects.get().vehicles.get(), self.vehicle)
