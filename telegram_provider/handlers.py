@@ -18,7 +18,7 @@ from django.core.cache.backends.dummy import DummyCache
 from django.core.files import File
 from django.core.files.base import ContentFile
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Q, QuerySet
 from django.utils.timezone import now
 from telegram import Update
 from telegram.constants import ChatType, ReactionEmoji
@@ -454,6 +454,25 @@ def vehicle_number_match_key(vehicle_number: str) -> str:
     return key.casefold()
 
 
+async def _find_vehicle(lines: QuerySet[Line], vehicle_number: str) -> Vehicle | None:
+    """The first vehicle on these lines whose number matches, or None.
+
+    Identification numbers such as "EMU 03" or "03 (40 renum)" cannot be
+    compared with a plain __istartswith lookup, so candidates are filtered in
+    Python on their exact match key instead.
+    """
+    vehicle_key = vehicle_number_match_key(vehicle_number)
+    async for candidate in Vehicle.objects.filter(lines__in=lines).exclude(
+        status__in=[
+            VehicleStatus.MARRIED,
+            VehicleStatus.DECOMMISSIONED,
+        ]
+    ):
+        if vehicle_number_match_key(candidate.identification_no) == vehicle_key:
+            return candidate
+    return None
+
+
 async def spot(update: Update, context) -> None:
     user = await _sender_account(update.message)
     if user is None:
@@ -483,21 +502,8 @@ async def spot(update: Update, context) -> None:
             await update.message.reply_html(text=error_text)
             raise Exception(error_text)
 
-        # Search for vehicle among every vehicle assigned to the channel's
-        # lines. Identification numbers such as "EMU 03" or "03 (40 renum)"
-        # cannot be compared with a plain __istartswith lookup, so candidates
-        # are filtered in Python on their exact match key instead.
-        vehicle_key = vehicle_number_match_key(args.vehicle_number)
-        vehicle: Vehicle | None = None
-        async for candidate in Vehicle.objects.filter(lines__in=lines).exclude(
-            status__in=[
-                VehicleStatus.MARRIED,
-                VehicleStatus.DECOMMISSIONED,
-            ]
-        ):
-            if vehicle_number_match_key(candidate.identification_no) == vehicle_key:
-                vehicle = candidate
-                break
+        # Search for vehicle among every vehicle assigned to the channel's lines
+        vehicle = await _find_vehicle(lines, args.vehicle_number)
 
         if vehicle is None:
             error_text = (
@@ -612,16 +618,7 @@ async def submit_link(update: Update, context) -> None:
         # Resolve optional vehicle within the line
         vehicle_id = None
         if args.vehicle:
-            vehicle = await Vehicle.objects.filter(
-                Q(identification_no__istartswith=args.vehicle)
-                & Q(lines__in=lines)
-                & ~Q(
-                    status__in=[
-                        VehicleStatus.MARRIED,
-                        VehicleStatus.DECOMMISSIONED,
-                    ]
-                )
-            ).afirst()
+            vehicle = await _find_vehicle(lines, args.vehicle)
 
             if vehicle is None:
                 error_text = (
